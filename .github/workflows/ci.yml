@@ -75,3 +75,32 @@ jobs:
             echo "::error::Expected Java 11 bytecode (major 55), got major $major."
             exit 1
           fi
+
+  # The README promises Kotlin 2.1+. A dependency bump that drags kotlin-stdlib
+  # past the 2.2 line breaks that without failing anything above, so compile
+  # and run a tiny consumer on Kotlin 2.1 against the artifact as published.
+  consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Gradle 8.13 for the consumer: the Kotlin 2.1 Gradle plugin predates
+      # Gradle 9. The library's own build still runs through the wrapper.
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Publish to a repository inside the workspace
+        run: ./gradlew publishToMavenLocal -Dmaven.repo.local="$GITHUB_WORKSPACE/build/consumer-repo" --console=plain
+
+      - name: Compile and run the consumer on Kotlin 2.1
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' build.gradle.kts)
+          gradle -p consumer-check run --console=plain \
+            -PlogduckRepo="$GITHUB_WORKSPACE/build/consumer-repo" -PlogduckVersion="$v"
