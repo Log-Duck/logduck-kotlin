@@ -8,7 +8,7 @@ Runs on Java 11 or newer, and on Android with **minSdk 26** (the API uses
 
 ```kotlin
 dependencies {
-    implementation("com.logduck:logduck:1.1.0")
+    implementation("com.logduck:logduck:1.2.0")
 }
 ```
 
