@@ -47,6 +47,11 @@ public data class LogDuckOptions @JvmOverloads constructor(
      * The most one attempt may take in total — connecting, sending and reading
      * the response. With the single retry, a failing [LogDuckClient.send] can
      * take up to about twice this plus a second.
+     *
+     * The default transport blocks a thread and cannot be interrupted, so when
+     * an attempt times out the caller moves on but that thread stays busy
+     * until the connection's own connect and read timeouts (each set to this
+     * value) end it.
      */
     public val timeout: Duration = Duration.ofSeconds(30),
 

@@ -311,7 +311,8 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
     /**
      * Sends what is queued and stops the background thread, waiting up to
-     * [timeout] for that last send so a plain JVM does not exit before it.
+     * [timeout] (2 seconds by default) for that last send so a plain JVM does
+     * not exit before it.
      * Hits it could not send stay in `queueDir`, when set. Later calls do
      * nothing.
      */
@@ -632,7 +633,9 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         /** The server answers 413 to a body over 64 KiB. */
         const val MAX_BODY_BYTES = 65_536
         const val HOST_LIMIT = 253
-        val CLOSE_TIMEOUT: Duration = Duration.ofSeconds(5)
+        // Under Android's 5-second ANR threshold, in case close() is called on
+        // the main thread.
+        val CLOSE_TIMEOUT: Duration = Duration.ofSeconds(2)
         const val QUEUE_LIMIT = 500
         const val SCREEN_LIMIT = 128
         const val USER_ID_LIMIT = 128
