@@ -4,6 +4,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Weekly, so a new JDK or a dependency change upstream shows up here rather
+  # than in a customer's build.
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,10 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The library targets Java 11 bytecode; these are the JDKs it has to
-        # keep working under. Gradle downloads the 11 toolchain it compiles
-        # against regardless of which one runs the build.
-        java: ["11", "17", "21"]
+        # The library targets Java 11 bytecode; these are the JDKs the tests
+        # run on (via -PtestJdk; without it they would run on the 11 toolchain
+        # it compiles with). Gradle 9 needs 17+ to run at all, so 11 is not a
+        # runner here: the bytecode check below holds that line.
+        java: ["17", "21", "25"]
     steps:
       - uses: actions/checkout@v6
 
@@ -30,7 +36,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - run: ./gradlew build --console=plain
+      - run: ./gradlew build -PtestJdk=${{ matrix.java }} --console=plain
 
       - if: failure()
         uses: actions/upload-artifact@v4
