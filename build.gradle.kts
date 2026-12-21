@@ -20,13 +20,26 @@ dependencies {
     // surface — suspend functions in the client, JsonElement in event data —
     // so a consumer needs them on its own compile classpath.
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-    api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+    api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
 
     testImplementation(kotlin("test"))
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
 }
 
 kotlin {
+    // Compiled by Kotlin 2.5, but consumable from Kotlin 2.1: a compiler reads
+    // metadata one version ahead of its own, so everything published — this
+    // artifact's metadata, kotlin-stdlib, and the kotlinx libraries' own
+    // stdlib requirement — has to stay on the 2.2 line. Android apps lag the
+    // compiler (LogDuck's own was on 2.2.21 when this was set). That is also
+    // why kotlinx-serialization is 1.9.0: 1.10+ needs stdlib 2.3+.
+    // Coroutines 1.11.0 needs stdlib 2.2.20, which fits.
+    coreLibrariesVersion = "2.2.21"
+    compilerOptions {
+        languageVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
+        apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
+    }
+
     // 11 rather than anything newer: this is meant to work from an Android app
     // (minSdk 26) as well as a server, and Android build tooling is the
     // constraint. Gradle itself needs 17+ to run; that does not move this.

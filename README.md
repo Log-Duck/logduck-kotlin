@@ -4,7 +4,7 @@ Official Kotlin and Java SDK for [LogDuck](https://logduck.com) — send events
 from your app and get notified about the ones that matter.
 
 Runs on Java 11 or newer, and on Android with **minSdk 26** (the API uses
-`java.time`). Kotlin callers need Kotlin 2.4 or newer.
+`java.time`). Kotlin callers need Kotlin 2.1 or newer.
 
 ```kotlin
 dependencies {
@@ -320,7 +320,7 @@ usage.screen("Checkout")
 
 The SDK has no Android dependency, so it installs no hooks of its own — the
 observer above is the wiring. On a plain JVM, use `FileUsageStorage(dir)` and
-call `usage.close()` before exiting: it sends what is queued, waiting up to 5
+call `usage.close()` before exiting: it sends what is queued, waiting up to 2
 seconds (`close(timeout)` to change that). Hits are labelled `platform`
 `android` there too.
 

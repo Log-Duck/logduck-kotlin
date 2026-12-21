@@ -12,7 +12,7 @@ All notable changes to this SDK. The format follows
   callers who must not block.
 - `LogDuckEvent.builder(type)`, so Java can set `data` without passing nulls.
 - `LogDuckException.code`: the server's error code, e.g. `EVENT_CAP_EXCEEDED`.
-- `LogDuckUsage.close(timeout)`; `close()` now waits up to 5 seconds for the
+- `LogDuckUsage.close(timeout)`; `close()` now waits up to 2 seconds for the
   final send.
 - `LogDuckUsage.screen(name)` is callable from Java without `previous`.
 
@@ -25,8 +25,9 @@ All notable changes to this SDK. The format follows
 - Usage hits are batched by size (64 KiB) as well as count. A 413 splits the
   batch; after a 429 nothing is sent until `Retry-After` has passed.
 - `appId` is cut to 253 characters instead of every hit being refused.
-- Built with Kotlin 2.5.0, kotlinx-coroutines 1.11.0 and
-  kotlinx-serialization-json 1.13.0; Kotlin callers need Kotlin 2.4 or newer.
+- Built with Kotlin 2.5.0 at language and API version 2.2, against
+  kotlin-stdlib 2.2.21, kotlinx-coroutines 1.11.0 and
+  kotlinx-serialization-json 1.9.0, so Kotlin 2.1 or newer can consume it.
   Still Java 11 bytecode. Tested on JDK 17, 21 and 25.
 
 ### Fixed
