@@ -10,18 +10,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.File
 import java.io.IOException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.Properties
 import java.util.UUID
-import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -78,7 +75,10 @@ public class LogDuckUsageOptions @JvmOverloads constructor(
      */
     public val key: String,
 
-    /** The app identifier, e.g. the Android application id. Sent as `host`. */
+    /**
+     * The app identifier, e.g. the Android application id. Sent as `host`,
+     * cut to the server's 253 characters.
+     */
     public val appId: String,
 
     /**
@@ -138,6 +138,11 @@ public class LogDuckUsageOptions @JvmOverloads constructor(
  * the session id lives in memory. Every method is safe from any thread and
  * returns at once — the work happens on one background daemon thread. Create
  * one instance per process.
+ *
+ * Every hit carries `platform: "android"`, including from a plain JVM: the
+ * server accepts only web, ios and android today.
+ *
+ * Android: needs minSdk 26 (it uses `java.time`).
  */
 public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private val url = "${options.baseUrl.trimEnd('/')}/v1/usage"
@@ -145,10 +150,17 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private val json = Json
     private val storage: UsageStorage = options.storage ?: MemoryStorage()
     private val queueFile = options.queueDir?.let { File(it, "logduck-usage-queue.json") }
+    private val host = options.appId.take(HOST_LIMIT)
 
-    private val executor: ScheduledExecutorService =
-        Executors.newSingleThreadScheduledExecutor { runnable ->
-            Thread(runnable, "logduck-usage").apply { isDaemon = true }
+    @Volatile private var worker: Thread? = null
+    private val executor =
+        ScheduledThreadPoolExecutor(1) { runnable ->
+            Thread(runnable, "logduck-usage").apply { isDaemon = true }.also { worker = it }
+        }.apply {
+            // close() waits for the final flush; a pending flush timer must not
+            // hold the executor open for its whole delay once it is shut down.
+            removeOnCancelPolicy = true
+            executeExistingDelayedTasksAfterShutdownPolicy = false
         }
     private val closed = AtomicBoolean(false)
 
@@ -165,9 +177,16 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private var persisted = false
     private var warnedRefused = false
 
+    /** No send before this: the server answered 429 (or sent Retry-After). */
+    private var notBefore: Instant? = null
+
+    /** Bytes of `{"key":…,"hits":[]}`, the part of every body that is not a hit. */
+    private val bodyOverhead: Int by lazy { utf8Size(body(emptyList())) }
+
     init {
         if (options.key.isEmpty()) warn("no key configured - every request will be refused")
         if (options.appId.isEmpty()) warn("no appId configured - hits cannot be attributed")
+        if (options.appId.length > HOST_LIMIT) warn("appId is longer than $HOST_LIMIT characters - it is cut to fit")
         submit {
             dimensions = cleanDimensions(options.dimensions)
             installId = storage.get(INSTALL_ID_KEY)
@@ -180,6 +199,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      * Records a `screen.view`. [previous] defaults to the name passed to the
      * previous call in this session. A blank name is ignored.
      */
+    @JvmOverloads
     public fun screen(name: String, previous: String? = null) {
         val at = options.clock.instant()
         val screen = name.trim().take(SCREEN_LIMIT)
@@ -289,8 +309,14 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         }
     }
 
-    /** Sends what is queued and stops the background thread. Later calls do nothing. */
-    public fun close() {
+    /**
+     * Sends what is queued and stops the background thread, waiting up to
+     * [timeout] for that last send so a plain JVM does not exit before it.
+     * Hits it could not send stay in `queueDir`, when set. Later calls do
+     * nothing.
+     */
+    @JvmOverloads
+    public fun close(timeout: Duration = CLOSE_TIMEOUT) {
         if (!closed.compareAndSet(false, true)) return
         try {
             executor.execute {
@@ -300,6 +326,14 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         } catch (_: RejectedExecutionException) {
         }
         executor.shutdown()
+        // From the SDK's own thread (a logger or storage calling back), waiting
+        // would only wait for ourselves.
+        if (Thread.currentThread() === worker) return
+        try {
+            executor.awaitTermination(timeout.toMillis(), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
     /** Blocks until every task submitted so far has run. For tests. */
@@ -331,7 +365,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                 put("type", type)
                 put("time", DateTimeFormatter.ISO_INSTANT.format(at))
                 put("platform", "android")
-                put("host", options.appId)
+                put("host", host)
                 put("sessionid", sessionId)
                 options.appVersion?.let { put("appversion", it.take(VERSION_LIMIT)) }
                 options.osVersion?.let { put("osversion", it.take(VERSION_LIMIT)) }
@@ -352,7 +386,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
         // In the background only background() itself sends, once.
         if (backgroundedAt != null) return
-        if (queue.size >= HITS_PER_REQUEST) {
+        if (queue.size >= HITS_PER_REQUEST && !held()) {
             cancelTimer()
             sendBatches(background = false)
         } else {
@@ -362,13 +396,16 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
     private fun scheduleTimer() {
         if (timer != null || closed.get()) return
+        // Not before a rate limit has lapsed.
+        val hold = notBefore?.let { Duration.between(options.clock.instant(), it) }
+        val delay = maxOf(options.flushInterval, hold ?: Duration.ZERO)
         timer = try {
             executor.schedule(
                 {
                     timer = null
                     sendBatches(background = false)
                 },
-                options.flushInterval.toMillis(),
+                delay.toMillis(),
                 TimeUnit.MILLISECONDS,
             )
         } catch (_: RejectedExecutionException) {
@@ -384,46 +421,96 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     /**
      * In the foreground, sends batch after batch until the queue is empty or a
      * send fails. In the background, sends one batch, without a retry: one
-     * network call per [background].
+     * network call per [background]. Nothing is sent while a rate limit holds.
      */
     private fun sendBatches(background: Boolean) {
-        var failed = false
-        while (queue.isNotEmpty()) {
-            val batch = queue.take(HITS_PER_REQUEST)
-            when (send(batch, retry = options.retryEnabled && !background)) {
-                Outcome.Sent -> repeat(batch.size) { queue.removeFirst() }
-                Outcome.Refused -> repeat(batch.size) { queue.removeFirst() }
-                Outcome.Failed -> failed = true
-            }
-            if (failed || background) break
+        var failed = held()
+        while (!failed && queue.isNotEmpty()) {
+            failed = !sendFront(batchSize(), retry = options.retryEnabled && !background)
+            if (background) break
         }
         // Hits that are still here wait for the next flush; nothing reschedules
         // it, so an offline device does not wake up every second to fail again.
         if (failed || background || persisted) saveQueue()
     }
 
-    private enum class Outcome { Sent, Refused, Failed }
+    /** Whether a rate limit still holds sends back. */
+    private fun held(): Boolean {
+        val until = notBefore ?: return false
+        if (options.clock.instant() < until) return true
+        notBefore = null
+        return false
+    }
+
+    /**
+     * How many hits from the front make one request: at most
+     * [HITS_PER_REQUEST], and at most [MAX_BODY_BYTES] of body. Always at least
+     * one, so an oversized hit is still tried, and dropped on its 413.
+     */
+    private fun batchSize(): Int {
+        var bytes = bodyOverhead
+        var count = 0
+        for (hit in queue) {
+            if (count == HITS_PER_REQUEST) break
+            val size = utf8Size(json.encodeToString(JsonObject.serializer(), hit)) + if (count > 0) 1 else 0
+            if (count > 0 && bytes + size > MAX_BODY_BYTES) break
+            bytes += size
+            count++
+        }
+        return count
+    }
+
+    /**
+     * Sends the first [count] queued hits and removes what the server took or
+     * refused. A 413 splits the batch in half and sends each half; a single
+     * hit that is still too large is dropped. Returns false when a send
+     * failed and the rest must wait.
+     */
+    private fun sendFront(count: Int, retry: Boolean): Boolean {
+        val batch = queue.take(count)
+        return when (send(batch, retry)) {
+            Outcome.Sent, Outcome.Refused -> {
+                repeat(count) { queue.removeFirst() }
+                true
+            }
+            Outcome.TooLarge -> if (count == 1) {
+                warn("a hit was dropped: the server refused it as too large")
+                queue.removeFirst()
+                true
+            } else {
+                val half = count / 2
+                sendFront(half, retry) && sendFront(count - half, retry)
+            }
+            Outcome.Failed -> false
+        }
+    }
+
+    private enum class Outcome { Sent, Refused, TooLarge, Failed }
+
+    private fun body(batch: List<JsonObject>): String = json.encodeToString(
+        JsonObject.serializer(),
+        buildJsonObject {
+            put("key", options.key)
+            put("hits", JsonArray(batch))
+        },
+    )
 
     private fun send(batch: List<JsonObject>, retry: Boolean): Outcome {
         val request = TransportRequest(
             url = url,
             headers = mapOf("Content-Type" to "text/plain", "User-Agent" to userAgent),
-            body = json.encodeToString(
-                JsonObject.serializer(),
-                buildJsonObject {
-                    put("key", options.key)
-                    put("hits", JsonArray(batch))
-                },
-            ),
+            body = body(batch),
         )
         val maxAttempts = if (retry) 2 else 1
 
         for (attempt in 1..maxAttempts) {
+            var retryAfterHeader: String? = null
             val decision = try {
                 val response = options.transport.perform(request)
+                retryAfterHeader = response.header("Retry-After")
                 RetryPolicy.decide(
                     status = response.status,
-                    retryAfterHeader = response.header("Retry-After"),
+                    retryAfterHeader = retryAfterHeader,
                     body = response.body,
                     attempt = attempt,
                     maxAttempts = maxAttempts,
@@ -440,7 +527,18 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                 is RetryDecision.Retry -> Thread.sleep(decision.delay.toMillis())
                 is RetryDecision.Fail -> {
                     val status = decision.error.status
-                    if (status == null || status == 429 || status >= 500) return Outcome.Failed
+                    if (status == 413) return Outcome.TooLarge
+                    if (status == null || status == 429 || status >= 500) {
+                        // Every device on this key shares the limiter, so
+                        // sending again before the window ends only extends it.
+                        val wait = if (status == 429) {
+                            decision.error.retryAfter
+                        } else {
+                            RetryPolicy.parseRetryAfterOrNull(retryAfterHeader)
+                        }
+                        wait?.let { notBefore = options.clock.instant().plus(it) }
+                        return Outcome.Failed
+                    }
                     if (!warnedRefused) {
                         warnedRefused = true
                         warn("the server answered $status; these hits are not being recorded", decision.error)
@@ -480,12 +578,15 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                 // queue, so a crash mid-write never leaves a truncated file.
                 val temp = File(file.parentFile, "${file.name}.tmp")
                 temp.writeText(json.encodeToString(JsonArray.serializer(), JsonArray(queue.toList())))
-                Files.move(
-                    temp.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
+                // A rename within one directory is atomic on Android and every
+                // Unix. java.nio.file.Files.move would say so explicitly, but
+                // it needs API 26 and is outside default core-library
+                // desugaring; File.renameTo is everywhere. Windows refuses to
+                // rename over an existing file, hence the second try.
+                if (!temp.renameTo(file)) {
+                    file.delete()
+                    if (!temp.renameTo(file)) throw IOException("could not replace $file")
+                }
                 persisted = true
             }
         } catch (error: IOException) {
@@ -512,6 +613,8 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         return out.ifEmpty { null }
     }
 
+    private fun utf8Size(text: String): Int = text.toByteArray(Charsets.UTF_8).size
+
     private fun warn(message: String, error: Throwable? = null) {
         options.logger.warn("usage: $message", error)
     }
@@ -525,6 +628,11 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
     internal companion object {
         const val HITS_PER_REQUEST = 50
+
+        /** The server answers 413 to a body over 64 KiB. */
+        const val MAX_BODY_BYTES = 65_536
+        const val HOST_LIMIT = 253
+        val CLOSE_TIMEOUT: Duration = Duration.ofSeconds(5)
         const val QUEUE_LIMIT = 500
         const val SCREEN_LIMIT = 128
         const val USER_ID_LIMIT = 128

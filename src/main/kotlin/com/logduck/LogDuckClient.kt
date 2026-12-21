@@ -31,6 +31,9 @@ import java.util.concurrent.CompletableFuture
  *
  * One instance is enough for a process — it holds no per-request state and is
  * safe to share between threads.
+ *
+ * Runs on Java 11+ and on Android with minSdk 26: the public API uses
+ * `java.time`.
  */
 public class LogDuckClient @JvmOverloads constructor(
     private val options: LogDuckOptions,

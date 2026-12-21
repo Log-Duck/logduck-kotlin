@@ -25,17 +25,29 @@ import kotlin.test.assertTrue
 /** Answers every request with [status], or throws while [offline]; records what it was sent. */
 private class UsageTransport(var status: Int = 204) : LogDuckTransport {
     @Volatile var offline = false
+    @Volatile var headers: Map<String, String> = emptyMap()
+
+    /** When set, decides the status per request instead of [status]. */
+    @Volatile var answer: ((TransportRequest) -> Int)? = null
     val requests = java.util.concurrent.CopyOnWriteArrayList<TransportRequest>()
 
     override fun perform(request: TransportRequest): TransportResponse {
         requests += request
         if (offline) throw IOException("offline")
-        return TransportResponse(status, "", emptyMap())
+        return TransportResponse(answer?.invoke(request) ?: status, "", headers)
     }
 
-    fun hits(): List<JsonObject> = requests.flatMap { request ->
-        Json.parseToJsonElement(request.body).jsonObject["hits"]!!.jsonArray.map { it.jsonObject }
-    }
+    fun hits(): List<JsonObject> = requests.flatMap { hitsOf(it) }
+}
+
+private fun hitsOf(request: TransportRequest): List<JsonObject> =
+    Json.parseToJsonElement(request.body).jsonObject["hits"]!!.jsonArray.map { it.jsonObject }
+
+/** A clock the test moves by hand. */
+private class MovableClock(var at: Instant) : Clock() {
+    override fun getZone() = ZoneOffset.UTC
+    override fun withZone(zone: java.time.ZoneId?) = this
+    override fun instant() = at
 }
 
 private class MapStorage : UsageStorage {
@@ -406,5 +418,151 @@ class LogDuckUsageTest {
         assertEquals(setOf("variant"), hit["dimensions"]!!.jsonObject.keys)
         assertEquals(1, warnings.size)
         assertTrue(warnings.single().contains("user_id"))
+    }
+
+    // -- request size -------------------------------------------------------
+
+    @Test
+    fun `a batch stays within 64 KiB of body even under 50 hits`() {
+        val usage = usage()
+        // Ten dimensions of 256 characters make each hit about 3 KB.
+        usage.setDimensions((0 until 10).associate { "d$it" to "x".repeat(256) })
+        repeat(50) { usage.screen("S$it") }
+        usage.flushNow()
+
+        assertTrue(transport.requests.size > 1, "expected the 50 hits to need several requests")
+        for (request in transport.requests) {
+            assertTrue(request.body.toByteArray(Charsets.UTF_8).size <= LogDuckUsage.MAX_BODY_BYTES)
+        }
+        assertEquals((0 until 50).map { "S$it" }, transport.hits().map { it.text("screen") })
+    }
+
+    @Test
+    fun `a 413 splits the batch in half until it fits`() {
+        val usage = usage()
+        // Pretend anything over two hits is too large.
+        transport.answer = { request -> if (hitsOf(request).size > 2) 413 else 204 }
+        repeat(5) { usage.screen("S$it") }
+        usage.flushNow()
+
+        val accepted = transport.requests.filter { hitsOf(it).size <= 2 }.flatMap { hitsOf(it) }
+        assertEquals((0 until 5).map { "S$it" }, accepted.map { it.text("screen") })
+
+        transport.requests.clear()
+        usage.flushNow()
+        assertTrue(transport.requests.isEmpty(), "nothing should be left queued")
+    }
+
+    @Test
+    fun `a single hit the server still finds too large is dropped with a warning`() {
+        val warnings = mutableListOf<String>()
+        val usage = usage(logger = { message, _ -> synchronized(warnings) { warnings += message } })
+        transport.status = 413
+        usage.screen("A")
+        usage.screen("B")
+        usage.flushNow()
+
+        // [A, B], then [A], then [B].
+        assertEquals(3, transport.requests.size)
+        assertEquals(2, warnings.count { it.contains("too large") })
+
+        transport.status = 204
+        transport.requests.clear()
+        usage.flushNow()
+        assertTrue(transport.requests.isEmpty())
+    }
+
+    // -- rate limits --------------------------------------------------------
+
+    @Test
+    fun `a 429 holds every send until Retry-After has passed`() {
+        val clock = MovableClock(now)
+        val usage = usage(clock = clock)
+        transport.status = 429
+        transport.headers = mapOf("Retry-After" to "10")
+        usage.screen("Home")
+        usage.flushNow()
+        assertEquals(1, transport.requests.size)
+
+        transport.status = 204
+        transport.requests.clear()
+        clock.at = now.plusSeconds(9)
+        usage.flushNow()
+        usage.background()
+        usage.awaitIdle()
+        assertTrue(transport.requests.isEmpty(), "sent during the Retry-After window")
+
+        clock.at = now.plusSeconds(10)
+        usage.flushNow()
+        assertEquals(listOf("screen.view", "app.background"), transport.hits().map { it.text("type") })
+    }
+
+    // -- close ----------------------------------------------------------------
+
+    @Test
+    fun `close waits for the final send`() {
+        val slow = LogDuckTransport { request ->
+            Thread.sleep(300)
+            transport.perform(request)
+        }
+        val usage = LogDuckUsage(
+            LogDuckUsageOptions(
+                key = "ld_client",
+                appId = "com.example.app",
+                flushInterval = Duration.ofHours(1),
+                transport = slow,
+                logger = quiet,
+            ),
+        )
+        usage.screen("Home")
+        usage.close()
+
+        assertEquals(listOf("Home"), transport.hits().map { it.text("screen") })
+    }
+
+    @Test
+    fun `close gives up waiting after its timeout`() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        val hanging = LogDuckTransport { request ->
+            release.await(30, java.util.concurrent.TimeUnit.SECONDS)
+            transport.perform(request)
+        }
+        val usage = LogDuckUsage(
+            LogDuckUsageOptions(
+                key = "ld_client",
+                appId = "com.example.app",
+                flushInterval = Duration.ofHours(1),
+                retryEnabled = false,
+                transport = hanging,
+                logger = quiet,
+            ),
+        )
+        try {
+            usage.screen("Home")
+            val started = System.nanoTime()
+            usage.close(Duration.ofMillis(200))
+            assertTrue(Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(5))
+        } finally {
+            release.countDown()
+        }
+    }
+
+    // -- appId ----------------------------------------------------------------
+
+    @Test
+    fun `an appId over 253 characters is cut to the server's limit`() {
+        val usage = LogDuckUsage(
+            LogDuckUsageOptions(
+                key = "ld_client",
+                appId = "a".repeat(300),
+                flushInterval = Duration.ofHours(1),
+                retryEnabled = false,
+                transport = transport,
+                logger = quiet,
+            ),
+        )
+        usage.screen("Home")
+        usage.flushNow()
+        assertEquals(253, transport.hits().single().text("host")!!.length)
     }
 }
