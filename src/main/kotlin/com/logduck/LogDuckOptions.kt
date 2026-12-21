@@ -43,7 +43,11 @@ public data class LogDuckOptions @JvmOverloads constructor(
      */
     public val maxRetryDelay: Duration = Duration.ofSeconds(10),
 
-    /** Request timeout. */
+    /**
+     * The most one attempt may take in total — connecting, sending and reading
+     * the response. With the single retry, a failing [LogDuckClient.send] can
+     * take up to about twice this plus a second.
+     */
     public val timeout: Duration = Duration.ofSeconds(30),
 
     /** API base URL. Override only for a self-hosted deployment or in tests. */

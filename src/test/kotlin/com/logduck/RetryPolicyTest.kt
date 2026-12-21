@@ -102,4 +102,32 @@ class RetryPolicyTest {
             RetryPolicy.parseRetryAfter("Sun, 02 Aug 2026 08:59:30 GMT", now),
         )
     }
+
+    @Test
+    fun `an error body is read when it is there and tolerated when it is not`() {
+        val full = ServerError.parse(
+            """{"error":{"code":"EVENT_CAP_EXCEEDED","message":"m","details":{"limit":10,"resetsAt":"r"}}}""",
+        )
+        assertEquals(ServerError("EVENT_CAP_EXCEEDED", "m", "r"), full)
+
+        val empty = ServerError(null, null, null)
+        for (body in listOf("", "not json", "[]", "{}", """{"error":"flat"}""", """{"error":{"code":5}}""")) {
+            assertEquals(empty, ServerError.parse(body), body)
+        }
+    }
+
+    @Test
+    fun `the event cap fails at once with no retryAfter when the header is absent`() {
+        val decision = RetryPolicy.decide(
+            status = 429,
+            retryAfterHeader = null,
+            body = """{"error":{"code":"EVENT_CAP_EXCEEDED","message":"m"}}""",
+            attempt = 1,
+            maxAttempts = 2,
+            maxRetryDelay = Duration.ofDays(1),
+        )
+        val fail = assertIs<RetryDecision.Fail>(decision)
+        assertEquals(null, fail.error.retryAfter)
+        assertEquals("EVENT_CAP_EXCEEDED", fail.error.code)
+    }
 }
