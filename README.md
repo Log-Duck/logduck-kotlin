@@ -3,8 +3,8 @@
 Official Kotlin and Java SDK for [LogDuck](https://logduck.com) — send events
 from your app and get notified about the ones that matter.
 
-Java 11 bytecode, so it works from server-side Kotlin and Java as well as from
-an Android app.
+Runs on Java 11 or newer, and on Android with **minSdk 26** (the API uses
+`java.time`). Kotlin callers need Kotlin 2.4 or newer.
 
 ```kotlin
 dependencies {
@@ -32,20 +32,29 @@ logduck.send(LogDuckEvent(type = "order.placed"))
 That is the whole minimal setup. Create an API key in your project settings —
 see [Authentication](https://logduck.com/docs#authentication).
 
-`send` is a `suspend` function. From Java, or anywhere without a coroutine
-scope, use `sendBlocking`:
+`send` is a `suspend` function. From Java, use `sendAsync` (a
+`CompletableFuture`) or `sendBlocking`, and `LogDuckEvent.builder` to set
+fields:
 
 ```java
 import com.logduck.LogDuckClient;
 import com.logduck.LogDuckEvent;
 import com.logduck.LogDuckOptions;
+import java.util.Map;
 
 LogDuckClient logduck = new LogDuckClient(
     new LogDuckOptions(System.getenv("LOGDUCK_API_KEY"), "checkout-api")
 );
 
-logduck.sendBlocking(new LogDuckEvent("order.placed"));
+logduck.sendAsync(
+    LogDuckEvent.builder("order.placed")
+        .message("Order placed on the Pro plan")
+        .data(Map.of("total", 4999))
+        .build()
+);
 ```
+
+`sendBlocking` blocks the calling thread — keep it off Android's main thread.
 
 ## Every option
 
@@ -68,7 +77,7 @@ val logduck = LogDuckClient(
         throwOnError = false,                       // optional, default false — true throws instead of returning null
         retryEnabled = true,                        // optional, default true  — retry once on 5xx, network errors and 429
         maxRetryDelay = Duration.ofSeconds(10),     // optional, default 10s   — never block your caller longer than this
-        timeout = Duration.ofSeconds(30),           // optional, default 30s   — per-request timeout
+        timeout = Duration.ofSeconds(30),           // optional, default 30s   — total per attempt; with the retry, at most ~2x + 1s
         baseUrl = "https://api.logduck.com",        // optional — override only for a self-hosted deployment
     ),
     transport = HttpUrlConnectionTransport(),       // optional — swap the HTTP layer, e.g. for OkHttp
@@ -80,9 +89,10 @@ logduck.send(
         type = "order.placed",                      // required — max 100 chars, naming rule below
         subject = "order_9127",                     // optional — what the event is about, max 500 chars
         sessionId = "sess_8f21c",                   // optional — groups related events, max 256 chars
+        message = "Order placed on the Pro plan",   // optional — the push notification body, max 500 chars
         time = Instant.now(),                       // optional — defaults to when the server received it
-        data = mapOf("total" to 4999, "currency" to "NOK"), // optional — strings, numbers, booleans,
-                                                    //            nulls, lists and nested maps
+        data = mapOf("total" to 4999, "currency" to "NOK"), // optional — strings, numbers, booleans, nulls,
+                                                    //   lists, arrays, nested maps; max 56 KiB as JSON
         emoji = "🛒",                                // optional — shown next to the event, max 10 chars
     )
 )
@@ -90,6 +100,10 @@ logduck.send(
 
 One client is enough for a process — it holds no per-request state and is safe
 to share between threads.
+
+Length limits count UTF-16 code units (`String.length`), as the server does. A
+`data` value JSON cannot carry — `NaN`, infinity — is sent as `null`; anything
+else unrecognised is sent as its `toString()`.
 
 **`message` is what a push notification shows.** Without it the body falls back
 to listing the first few `data` keys, which reads like `total: 4999, currency:
@@ -153,7 +167,20 @@ try {
 }
 ```
 
-`LogDuckException` carries `status`, `body` and `retryAfter`.
+`LogDuckException` carries `status`, `body`, `retryAfter` and `code`, the
+server's error code. Its message is the server's when the response has one.
+
+| Status | `code` | Meaning |
+|---|---|---|
+| 400 | `VALIDATION_ERROR` | The event is invalid; the message says which field |
+| 401 | `AUTHENTICATION_ERROR` | API key missing, invalid, expired or revoked |
+| 403 | `AUTHORIZATION_ERROR` | Project or environment archived, or the key does not allow this origin |
+| 413 | `PAYLOAD_TOO_LARGE` | Request body over 64 KiB |
+| 429 | `RATE_LIMIT_ERROR` | Per-key rate limit; `retryAfter` says when |
+| 429 | `EVENT_CAP_EXCEEDED` | The project's monthly event cap is reached; `retryAfter` is the time to the reset, or `null` if unknown |
+
+Problems the SDK catches before sending — a field too long, `data` over 56 KiB
+— fail the same way, with status 400 and no `code`.
 
 ## Retries and rate limits
 
@@ -173,7 +200,11 @@ that raw HTTP does not — the endpoint *requires* the header (16–36 character
 |---|---|
 | 5xx, network failure, timeout | retried once after 1 second |
 | 429 | retried once after the server's `Retry-After`, but only if that fits inside `maxRetryDelay` |
+| 429 `EVENT_CAP_EXCEEDED` | never retried — nothing is accepted until the billing cycle resets |
 | Any other 4xx | never retried — it will fail identically the second time |
+
+`timeout` bounds each attempt as a whole. Cancelling the calling coroutine
+cancels the send.
 
 The server rate-limits each API key in fixed one-minute windows, so `Retry-After`
 can be as much as 60 seconds. Blocking your caller that long is rarely
@@ -189,7 +220,9 @@ can never claim an origin that is not its own:
 
 | Field | |
 |---|---|
-| `requestip`, `requestagent` | The address and User-Agent the request came from |
+| `requestip`, `requestagent` | The address and User-Agent the request came from. Server keys only |
+| `requestdevice`, `requestbrowser`, `requestuaversion` | Device and browser classified from the User-Agent, and the classifier's version. Client keys only — they get no `requestip` or `requestagent` |
+| `sourcetype` | The key's source type, e.g. `client` |
 | `requestcountry`, `requestcontinent` | ISO 3166-1 alpha-2, and one of `AF`/`AN`/`AS`/`EU`/`NA`/`OC`/`SA` |
 | `requestregion` | First-level subdivision — state, province or region — by name |
 | `requestcity`, `requestcityid` | City name, and its GeoNames id, which tells Portland, Oregon from Portland, Maine |
@@ -286,21 +319,26 @@ usage.screen("Checkout")
 ```
 
 The SDK has no Android dependency, so it installs no hooks of its own — the
-observer above is the wiring. On a plain JVM, use `FileUsageStorage(dir)`.
+observer above is the wiring. On a plain JVM, use `FileUsageStorage(dir)` and
+call `usage.close()` before exiting: it sends what is queued, waiting up to 5
+seconds (`close(timeout)` to change that). Hits are labelled `platform`
+`android` there too.
 
 **What is sent.** `screen.view` (with `screen`, and `previousscreen` from the
 call before), `app.install` (once ever), `app.open` (once per process),
 `app.foreground` and `app.background`. Every hit carries a random id, the time,
-`platform` `android`, your `appId`, app and OS version, the SDK version, a
+`platform` `android`, your `appId` (cut to 253 characters), app and OS version, the SDK version, a
 session id, and any `dimensions` (at most ten lowercase keys, never an
 identifier). The session id lives in memory and is renewed after 30 minutes in
 the background.
 
-**Batching.** Hits are sent in batches of up to 50, a second after the first
-one queues. `background()` sends at once, in one request, and no timer runs
-until `foreground()`. A failed send keeps the hits for the next one (up to 500,
-on disk when `queueDir` is set); a 4xx drops the batch and logs one warning.
-Every method returns at once and is safe from any thread.
+**Batching.** Hits are sent in batches of up to 50 and 64 KiB, a second after
+the first one queues. `background()` sends at once, in one request, and no
+timer runs until `foreground()`. A failed send keeps the hits for the next one
+(up to 500, on disk when `queueDir` is set); after a 429 nothing is sent until
+its `Retry-After` has passed. A 413 splits the batch in half; any other 4xx
+drops it and logs one warning. Every method returns at once and is safe from
+any thread.
 
 **Consent and identity.** Anonymous by default: nothing that identifies the
 device is stored — the only thing written before consent is the flag that
@@ -370,8 +408,11 @@ val logduck = LogDuckClient(
 
 ```bash
 ./gradlew build
-./gradlew test
+./gradlew test -PtestJdk=25   # run the tests on another JDK; default is the Java 11 toolchain
 ```
+
+Gradle needs JDK 17 or newer to run; the build compiles Java 11 bytecode
+through a toolchain it downloads if missing.
 
 The public API is under `explicitApi()` — every public declaration needs an
 explicit visibility and return type, so adding to the compatibility surface is
