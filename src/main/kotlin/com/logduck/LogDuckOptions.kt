@@ -10,7 +10,11 @@ import java.time.Duration
  * seven arguments to set the two that are required.
  */
 public data class LogDuckOptions @JvmOverloads constructor(
-    /** Your LogDuck API key (required). Must start with `ld_`. */
+    /**
+     * Your LogDuck API key (required). Must start with `ld_`. Surrounding
+     * whitespace is trimmed; a key with a control character inside it fails
+     * every send locally.
+     */
     public val apiKey: String,
 
     /**
@@ -45,8 +49,11 @@ public data class LogDuckOptions @JvmOverloads constructor(
 
     /**
      * The most one attempt may take in total — connecting, sending and reading
-     * the response. With the single retry, a failing [LogDuckClient.send] can
-     * take up to about twice this plus a second.
+     * the response. A whole [LogDuckClient.send], retry and waits included,
+     * never blocks longer than this plus [maxRetryDelay] (40 s by default): a
+     * retry is attempted only when it fits, and the second attempt gets only
+     * what is left. Zero or negative means no limit, on the attempt and on the
+     * send.
      *
      * The default transport blocks a thread and cannot be interrupted, so when
      * an attempt times out the caller moves on but that thread stays busy
@@ -55,7 +62,11 @@ public data class LogDuckOptions @JvmOverloads constructor(
      */
     public val timeout: Duration = Duration.ofSeconds(30),
 
-    /** API base URL. Override only for a self-hosted deployment or in tests. */
+    /**
+     * API base URL. Override only for a self-hosted deployment or in tests.
+     * Must be an absolute https URL; plain http is accepted for localhost,
+     * 127.0.0.1 and ::1 only. Anything else fails every send locally.
+     */
     public val baseUrl: String = "https://api.logduck.com",
 )
 

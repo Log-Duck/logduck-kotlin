@@ -52,5 +52,11 @@ public class LogDuckException @JvmOverloads constructor(
          * until the billing cycle resets, so the client never retries it.
          */
         public const val EVENT_CAP_EXCEEDED: String = "EVENT_CAP_EXCEEDED"
+
+        /**
+         * The request body is over the server's 64 KiB. Raised locally, before
+         * anything is sent, with a [status] of 413.
+         */
+        public const val PAYLOAD_TOO_LARGE: String = "PAYLOAD_TOO_LARGE"
     }
 }

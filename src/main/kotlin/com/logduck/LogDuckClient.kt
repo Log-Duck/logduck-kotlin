@@ -17,6 +17,9 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.URISyntaxException
+import java.time.Duration
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
@@ -54,12 +57,37 @@ public class LogDuckClient @JvmOverloads constructor(
         ignoreUnknownKeys = true
     }
 
+    // Trimmed once: a key pasted with a trailing newline would otherwise be
+    // refused by the server on every send, or rejected by the HTTP layer as a
+    // header injection.
+    private val apiKey = options.apiKey.trim()
+
+    /** Why the key cannot be used, or `null`. Never contains the key itself. */
+    private val apiKeyProblem: String? = when {
+        apiKey.isEmpty() -> "API key is not configured"
+        apiKey.any { it < ' ' || it == '\u007F' } -> "API key is invalid"
+        else -> null
+    }
+
+    /** `null` when [LogDuckOptions.baseUrl] is unusable. */
+    private val eventsUrl: String? = eventsUrl(options.baseUrl)
+
+    /** Per attempt, in milliseconds; `null` for no limit. */
+    private val attemptTimeout: Long? = asLimit(options.timeout)
+
+    /**
+     * The most a whole send may take, retry and waits included: [attemptTimeout]
+     * plus [LogDuckOptions.maxRetryDelay]. `null` when attempts are unbounded.
+     */
+    private val budget: Long? = attemptTimeout?.let { it + millisOf(options.maxRetryDelay) }
+
     init {
-        if (options.apiKey.isEmpty()) {
-            logger.warn("API key is not configured - all requests will fail", null)
-        }
+        apiKeyProblem?.let { logger.warn("$it - all requests will fail", null) }
         if (options.source.isEmpty()) {
             logger.warn("source is not configured - all requests will fail", null)
+        }
+        if (eventsUrl == null) {
+            logger.warn("baseUrl is not an absolute https URL (http only for localhost) - all requests will fail", null)
         }
     }
 
@@ -72,10 +100,10 @@ public class LogDuckClient @JvmOverloads constructor(
     public fun validateConfiguration(): Boolean {
         var valid = true
 
-        if (options.apiKey.isEmpty()) {
-            logger.warn("validation failed: API key is not configured", null)
+        if (apiKeyProblem != null) {
+            logger.warn("validation failed: $apiKeyProblem", null)
             valid = false
-        } else if (!options.apiKey.startsWith("ld_")) {
+        } else if (!apiKey.startsWith("ld_")) {
             logger.warn("validation failed: API key must start with 'ld_'", null)
             valid = false
         }
@@ -85,6 +113,14 @@ public class LogDuckClient @JvmOverloads constructor(
             valid = false
         } else if (options.source.length > SOURCE_LIMIT) {
             logger.warn("validation failed: source exceeds $SOURCE_LIMIT characters", null)
+            valid = false
+        }
+
+        if (eventsUrl == null) {
+            logger.warn(
+                "validation failed: baseUrl is not an absolute https URL (http only for localhost)",
+                null,
+            )
             valid = false
         }
 
@@ -118,13 +154,29 @@ public class LogDuckClient @JvmOverloads constructor(
             "validation failed: data exceeds $DATA_BYTES_LIMIT bytes as JSON",
         )
 
+        // The server refuses a body over 64 KiB. Escaping can take one past
+        // that even when every field is within its own limit.
+        if (body.toByteArray(Charsets.UTF_8).size > BODY_BYTES_LIMIT) {
+            return fail(
+                LogDuckException(
+                    "request body exceeds $BODY_BYTES_LIMIT bytes",
+                    413,
+                    null,
+                    null,
+                    null,
+                    LogDuckException.PAYLOAD_TOO_LARGE,
+                ),
+                "validation failed: request body exceeds $BODY_BYTES_LIMIT bytes",
+            )
+        }
+
         // One key for the whole call, reused across retries: that is what makes
         // a retry safe, since the server deduplicates on it.
         val request = TransportRequest(
-            url = "${options.baseUrl.trimEnd('/')}/v1/events",
+            url = eventsUrl!!,
             headers = mapOf(
                 "Content-Type" to "application/json",
-                "X-API-Key" to options.apiKey,
+                "X-API-Key" to apiKey,
                 // The server requires 16-36 characters of [A-Za-z0-9_-]. A UUID
                 // is 36 with hyphens, so it fits exactly.
                 "Idempotency-Key" to UUID.randomUUID().toString(),
@@ -134,18 +186,26 @@ public class LogDuckClient @JvmOverloads constructor(
         )
 
         val maxAttempts = if (options.retryEnabled) 2 else 1
+        val started = System.nanoTime()
+        fun elapsed(): Long = (System.nanoTime() - started) / 1_000_000
+
+        // A wait fits when it ends before the budget does, leaving the next
+        // attempt some time: that is what keeps a send inside the budget.
+        fun fits(wait: Duration): Boolean = budget == null || elapsed() + wait.toMillis() < budget
 
         for (attempt in 1..maxAttempts) {
+            val limit = attemptTimeout?.let { minOf(it, budget!! - elapsed()) }
             val response = try {
-                perform(request)
+                perform(request, limit)
             } catch (error: Exception) {
                 // A cancelled caller surfaces here as a CancellationException;
                 // that is not a network failure and must not be reported as one.
                 currentCoroutineContext().ensureActive()
-                when (
-                    val decision =
-                        RetryPolicy.decideTransportFailure(error, attempt, maxAttempts)
-                ) {
+                var decision = RetryPolicy.decideTransportFailure(error, attempt, maxAttempts)
+                if (decision is RetryDecision.Retry && !fits(decision.delay)) {
+                    decision = RetryPolicy.decideTransportFailure(error, attempt, attempt)
+                }
+                when (decision) {
                     is RetryDecision.Retry -> {
                         logger.warn(decision.reason, null)
                         delay(decision.delay.toMillis())
@@ -156,14 +216,18 @@ public class LogDuckClient @JvmOverloads constructor(
                 }
             }
 
-            val decision = RetryPolicy.decide(
+            fun decide(lastAttempt: Int) = RetryPolicy.decide(
                 status = response.status,
                 retryAfterHeader = response.header("Retry-After"),
                 body = response.body,
                 attempt = attempt,
-                maxAttempts = maxAttempts,
+                maxAttempts = lastAttempt,
                 maxRetryDelay = options.maxRetryDelay,
             )
+
+            var decision = decide(maxAttempts)
+            // A retry whose wait would outlast the budget is not attempted.
+            if (decision is RetryDecision.Retry && !fits(decision.delay)) decision = decide(attempt)
 
             when (decision) {
                 RetryDecision.Succeed -> return parse(response.body, response.status)
@@ -181,9 +245,9 @@ public class LogDuckClient @JvmOverloads constructor(
     /**
      * Blocking [send], for Java callers and anywhere without a coroutine scope.
      *
-     * Blocks the calling thread for up to about twice [LogDuckOptions.timeout]
-     * plus a second when the first attempt fails, so keep it off a UI thread;
-     * [sendAsync] does not block.
+     * Blocks the calling thread for at most [LogDuckOptions.timeout] plus
+     * [LogDuckOptions.maxRetryDelay] (40 s by default), so keep it off a UI
+     * thread; [sendAsync] does not block.
      */
     public fun sendBlocking(event: LogDuckEvent): LogDuckResponse? = runBlocking { send(event) }
 
@@ -197,7 +261,7 @@ public class LogDuckClient @JvmOverloads constructor(
         scope.future { send(event) }
 
     /**
-     * One attempt, bounded by [LogDuckOptions.timeout] in total.
+     * One attempt, bounded by [limit] milliseconds in total (`null`: no limit).
      *
      * The transport is blocking and cannot be interrupted, so it runs on
      * [dispatcher] outside the caller's job, and the caller waits on it only
@@ -207,19 +271,24 @@ public class LogDuckClient @JvmOverloads constructor(
      * The timeout is measured on [dispatcher], so it is wall-clock time even
      * when the caller runs under a virtual-time test scheduler.
      */
-    private suspend fun perform(request: TransportRequest): TransportResponse =
+    private suspend fun perform(request: TransportRequest, limit: Long?): TransportResponse =
         withContext(dispatcher) {
             val attempt = scope.async { transport.perform(request) }
-            withTimeoutOrNull(options.timeout.toMillis()) { attempt.await() }
+            if (limit == null) return@withContext attempt.await()
+            // A non-positive limit means the budget is spent: report it as the
+            // timeout it is rather than making a request that cannot finish.
+            withTimeoutOrNull(maxOf(limit, 1)) { attempt.await() }
                 ?: run {
                     attempt.cancel()
-                    throw SocketTimeoutException("request timed out after ${options.timeout.toMillis()} ms")
+                    throw SocketTimeoutException("request timed out after ${maxOf(limit, 1)} ms")
                 }
         }
 
     // -- request construction ------------------------------------------------
 
     private fun validate(event: LogDuckEvent): String? = when {
+        apiKeyProblem != null -> apiKeyProblem
+        eventsUrl == null -> "baseUrl is not an absolute https URL (http only for localhost)"
         event.type.isBlank() -> "type is required"
         event.type.length > TYPE_LIMIT -> "type exceeds $TYPE_LIMIT characters"
         options.source.isEmpty() -> "source is not configured"
@@ -298,6 +367,49 @@ public class LogDuckClient @JvmOverloads constructor(
 
         /** The server's cap on `data`, as compact UTF-8 JSON (56 KiB). */
         const val DATA_BYTES_LIMIT = 57_344
+
+        /** The server's cap on the whole request body (64 KiB). */
+        const val BODY_BYTES_LIMIT = 65_536
+
+        private val LOOPBACK = setOf("localhost", "127.0.0.1", "[::1]", "::1")
+
+        /**
+         * `{baseUrl}/v1/events`, or `null` unless [baseUrl] is an absolute
+         * https URL with a host. Plain http is allowed for loopback only, so a
+         * key never crosses a network in the clear.
+         */
+        fun eventsUrl(baseUrl: String): String? {
+            val uri = try {
+                URI(baseUrl.trim())
+            } catch (_: URISyntaxException) {
+                return null
+            }
+            val host = uri.host?.lowercase() ?: return null
+            val ok = when (uri.scheme?.lowercase()) {
+                "https" -> true
+                "http" -> host in LOOPBACK
+                else -> false
+            }
+            return if (ok) "${baseUrl.trim().trimEnd('/')}/v1/events" else null
+        }
+
+        /** [value] in milliseconds: 0 when negative, saturated rather than overflowing. */
+        fun millisOf(value: Duration): Long = when {
+            value.isNegative -> 0
+            value.seconds >= Int.MAX_VALUE -> Int.MAX_VALUE.toLong() * 1000
+            else -> value.toMillis()
+        }
+
+        /** A usable limit in milliseconds, or `null` for none (zero, negative or too long), as .NET. */
+        fun asLimit(value: Duration): Long? {
+            if (value.isNegative || value.isZero) return null
+            val millis = try {
+                value.toMillis()
+            } catch (_: ArithmeticException) {
+                return null
+            }
+            return if (millis in 1 until Int.MAX_VALUE) millis else null
+        }
 
         private val ISO_INSTANT: DateTimeFormatter = DateTimeFormatter.ISO_INSTANT
     }

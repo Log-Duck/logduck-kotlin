@@ -99,8 +99,9 @@ internal object RetryPolicy {
             )
         }
 
-        // Any other 4xx is our fault and will fail identically next time.
-        if (status in 400..499) {
+        // Any other 4xx is our fault and will fail identically next time. A
+        // 1xx or 3xx is not something a retry changes either.
+        if (status < 500) {
             val message = error.message ?: clientErrorMessage(status)
             return RetryDecision.Fail(
                 LogDuckException(message, status, body, null, null, error.code),
@@ -115,7 +116,7 @@ internal object RetryPolicy {
             )
         }
 
-        val failure = "Request failed with status $status after $maxAttempts attempts"
+        val failure = "Request failed with status $status after ${attempts(maxAttempts)}"
         return RetryDecision.Fail(
             LogDuckException(
                 error.message?.let { "$it ($failure)" } ?: failure,
@@ -125,7 +126,7 @@ internal object RetryPolicy {
                 null,
                 error.code,
             ),
-            "event failed after $maxAttempts attempts",
+            "event failed after ${attempts(maxAttempts)}",
         )
     }
 
@@ -144,10 +145,10 @@ internal object RetryPolicy {
 
         return RetryDecision.Fail(
             LogDuckException(
-                "${error.message} (after $maxAttempts attempts)",
+                "${error.message} (after ${attempts(maxAttempts)})",
                 cause = error,
             ),
-            "event failed after $maxAttempts attempts: ${error.message}",
+            "event failed after ${attempts(maxAttempts)}: ${error.message}",
         )
     }
 
@@ -178,6 +179,8 @@ internal object RetryPolicy {
             null
         }
     }
+
+    private fun attempts(count: Int): String = if (count == 1) "1 attempt" else "$count attempts"
 
     /** Used only when the response body carries no message of its own. */
     private fun clientErrorMessage(status: Int): String = when (status) {

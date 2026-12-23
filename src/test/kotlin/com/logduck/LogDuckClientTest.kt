@@ -771,4 +771,183 @@ class LogDuckClientTest {
         }
         assertIs<LogDuckException>(error.cause)
     }
+    // -- configuration ------------------------------------------------------
+
+    @Test
+    fun `the api key is trimmed before it is sent`() = runTest {
+        val transport = FakeTransport(listOf(FakeTransport.ok()))
+        val client = LogDuckClient(LogDuckOptions(apiKey = "  ld_test_key\n", source = "s"), transport, silent)
+
+        assertTrue(client.validateConfiguration())
+        assertNotNull(client.send(LogDuckEvent(type = "user.signup")))
+        assertEquals("ld_test_key", transport.requests.single().headers["X-API-Key"])
+    }
+
+    @Test
+    fun `an empty key or one with a control character fails locally and is never logged`() = runTest {
+        for (key in listOf("", "   ", "ld_abc\r\nX-Evil: 1", "ld_a\tb", "ld_a\u007Fb")) {
+            val warnings = mutableListOf<String>()
+            val logger = LogDuckLogger { message, error -> warnings += message + (error?.message ?: "") }
+            val transport = FakeTransport(listOf(FakeTransport.ok()))
+            val client = LogDuckClient(LogDuckOptions(apiKey = key, source = "s"), transport, logger)
+
+            assertFalse(client.validateConfiguration(), "key ${key.length}")
+            assertNull(client.send(LogDuckEvent(type = "user.signup")))
+            assertEquals(0, transport.callCount)
+            if (key.isNotBlank()) {
+                assertTrue(warnings.none { "ld_a" in it }, warnings.toString())
+            }
+
+            val loud = LogDuckClient(
+                LogDuckOptions(apiKey = key, source = "s", throwOnError = true),
+                transport,
+                silent,
+            )
+            val error = assertFailsWith<LogDuckException> { loud.send(LogDuckEvent(type = "user.signup")) }
+            assertEquals(400, error.status)
+            assertFalse("ld_a" in error.message!!)
+        }
+    }
+
+    @Test
+    fun `baseUrl must be absolute https, or http on loopback`() = runTest {
+        val valid = listOf(
+            "https://api.logduck.com",
+            "https://self.example.com/logduck/",
+            "http://localhost:8080",
+            "http://127.0.0.1:5001",
+            "http://[::1]:5001",
+        )
+        val invalid = listOf("api.logduck.com", "http://api.logduck.com", "ftp://api.logduck.com", "https://", "", "not a url")
+
+        for (url in valid) {
+            val transport = FakeTransport(listOf(FakeTransport.ok()))
+            val client = LogDuckClient(LogDuckOptions(apiKey = "ld_k", source = "s", baseUrl = url), transport, silent)
+            assertTrue(client.validateConfiguration(), url)
+            assertNotNull(client.send(LogDuckEvent(type = "user.signup")), url)
+            assertEquals("${url.trimEnd('/')}/v1/events", transport.requests.single().url)
+        }
+        for (url in invalid) {
+            val transport = FakeTransport(listOf(FakeTransport.ok()))
+            val client = LogDuckClient(
+                LogDuckOptions(apiKey = "ld_k", source = "s", baseUrl = url, throwOnError = true),
+                transport,
+                silent,
+            )
+            assertFalse(client.validateConfiguration(), url)
+            val error = assertFailsWith<LogDuckException>(url) { client.send(LogDuckEvent(type = "user.signup")) }
+            assertEquals(400, error.status, url)
+            assertEquals(0, transport.callCount, url)
+        }
+    }
+
+    @Test
+    fun `a zero or negative timeout means no limit`() = runTest {
+        for (timeout in listOf(Duration.ZERO, Duration.ofSeconds(-1), Duration.ofDays(365_000))) {
+            val transport = FakeTransport(listOf(FakeTransport.ok()))
+            val client = LogDuckClient(
+                LogDuckOptions(apiKey = "ld_k", source = "s", timeout = timeout),
+                transport,
+                silent,
+            )
+            assertNotNull(client.send(LogDuckEvent(type = "user.signup")), "$timeout")
+        }
+    }
+
+    @Test
+    fun `a whole body over 64 KiB is refused before it is sent`() = runTest {
+        // data is within its own cap; control characters in the text fields
+        // escape to six bytes each and take the body past 64 KiB.
+        val transport = FakeTransport(listOf(FakeTransport.ok()))
+        val client = LogDuckClient(
+            LogDuckOptions(apiKey = "ld_k", source = "\u0001".repeat(200), throwOnError = true),
+            transport,
+            silent,
+        )
+        val error = assertFailsWith<LogDuckException> {
+            client.send(
+                LogDuckEvent(
+                    type = "a.b",
+                    subject = "\u0001".repeat(500),
+                    sessionId = "\u0001".repeat(256),
+                    message = "\u0001".repeat(500),
+                    data = mapOf("f" to "a".repeat(57_344 - 12)),
+                ),
+            )
+        }
+        assertEquals(413, error.status)
+        assertEquals(LogDuckException.PAYLOAD_TOO_LARGE, error.code)
+        assertEquals(0, transport.callCount)
+    }
+
+    @Test
+    fun `a 3xx is not retried`() = runTest {
+        val transport = FakeTransport(listOf(FakeTransport.status(302)))
+        assertNull(client(transport).send(LogDuckEvent(type = "user.signup")))
+        assertEquals(1, transport.callCount)
+    }
+
+    // -- the total budget ---------------------------------------------------
+
+    @Test
+    fun `a rate-limit retry gets only what is left of timeout plus maxRetryDelay`() = runBlocking {
+        val calls = AtomicInteger()
+        val client = LogDuckClient(
+            LogDuckOptions(
+                apiKey = "ld_k",
+                source = "s",
+                throwOnError = true,
+                timeout = Duration.ofSeconds(1),
+                maxRetryDelay = Duration.ofSeconds(2),
+            ),
+            transport = {
+                if (calls.incrementAndGet() == 1) {
+                    TransportResponse(429, "", mapOf("Retry-After" to "2"))
+                } else {
+                    Thread.sleep(5_000)
+                    TransportResponse(200, """{"success":true,"eventId":"e","time":"t"}""", emptyMap())
+                }
+            },
+            logger = silent,
+        )
+
+        val started = System.nanoTime()
+        val error = assertFailsWith<LogDuckException> { client.send(LogDuckEvent(type = "user.signup")) }
+        val elapsed = Duration.ofNanos(System.nanoTime() - started)
+
+        assertEquals(2, calls.get())
+        // Reported as a timeout, as a single timed-out attempt is.
+        assertIs<SocketTimeoutException>(error.cause)
+        assertTrue(elapsed < Duration.ofMillis(3_500), "took $elapsed, budget 3 s")
+    }
+
+    @Test
+    fun `a retry that would outlast the budget is not attempted`() = runBlocking {
+        val calls = AtomicInteger()
+        val client = LogDuckClient(
+            LogDuckOptions(
+                apiKey = "ld_k",
+                source = "s",
+                throwOnError = true,
+                timeout = Duration.ofMillis(500),
+                maxRetryDelay = Duration.ofMillis(500),
+            ),
+            transport = {
+                calls.incrementAndGet()
+                Thread.sleep(5_000)
+                TransportResponse(200, "{}", emptyMap())
+            },
+            logger = silent,
+        )
+
+        val started = System.nanoTime()
+        val error = assertFailsWith<LogDuckException> { client.send(LogDuckEvent(type = "user.signup")) }
+        val elapsed = Duration.ofNanos(System.nanoTime() - started)
+
+        // 500 ms spent, and the 1 s retry delay would end past the 1 s budget.
+        assertEquals(1, calls.get())
+        assertIs<SocketTimeoutException>(error.cause)
+        assertTrue(error.message!!.endsWith("(after 1 attempt)"), error.message)
+        assertTrue(elapsed < Duration.ofMillis(1_500), "took $elapsed")
+    }
 }
