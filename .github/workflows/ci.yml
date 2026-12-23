@@ -34,7 +34,7 @@ jobs:
           distribution: temurin
           java-version: ${{ matrix.java }}
 
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@v6
 
       - run: ./gradlew build -PtestJdk=${{ matrix.java }} --console=plain
 
@@ -56,7 +56,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@v6
 
       # The published jar must carry Java 11 bytecode. A toolchain
       # misconfiguration silently produces a newer class file version, which
@@ -92,7 +92,7 @@ jobs:
 
       # Gradle 8.13 for the consumer: the Kotlin 2.1 Gradle plugin predates
       # Gradle 9. The library's own build still runs through the wrapper.
-      - uses: gradle/actions/setup-gradle@v5
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "8.13"
 
