@@ -547,6 +547,109 @@ class LogDuckUsageTest {
         }
     }
 
+    @Test
+    fun `close writes the queue to disk before its final send`() {
+        val dir = Files.createTempDirectory("logduck-usage").toFile()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val hanging = LogDuckTransport { request ->
+            release.await(30, java.util.concurrent.TimeUnit.SECONDS)
+            transport.perform(request)
+        }
+        try {
+            val usage = LogDuckUsage(
+                LogDuckUsageOptions(
+                    key = "ld_client",
+                    appId = "com.example.app",
+                    queueDir = dir,
+                    flushInterval = Duration.ofHours(1),
+                    transport = hanging,
+                    logger = quiet,
+                ),
+            )
+            usage.screen("Home")
+            usage.screen("Checkout")
+            // Returns while the send still hangs; a plain JVM would exit now.
+            usage.close(Duration.ofMillis(200))
+
+            val saved = Json.parseToJsonElement(File(dir, "logduck-usage-queue.json").readText()).jsonArray
+            assertEquals(listOf("Home", "Checkout"), saved.map { it.jsonObject.text("screen") })
+        } finally {
+            release.countDown()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a hit recorded while close runs is sent, saved or reported, never lost silently`() {
+        repeat(40) { round ->
+            val withDisk = round % 2 == 0
+            val dir = Files.createTempDirectory("logduck-usage").toFile()
+            val sink = UsageTransport()
+            val dropped = java.util.concurrent.atomic.AtomicInteger()
+            val logger = LogDuckLogger { message, _ -> if ("a hit was dropped" in message) dropped.incrementAndGet() }
+            val usage = LogDuckUsage(
+                LogDuckUsageOptions(
+                    key = "ld_client",
+                    appId = "com.example.app",
+                    queueDir = if (withDisk) dir else null,
+                    flushInterval = Duration.ofHours(1),
+                    retryEnabled = false,
+                    transport = sink,
+                    logger = logger,
+                ),
+            )
+            val recorded = 200
+            val go = java.util.concurrent.CountDownLatch(1)
+            val screens = Thread {
+                go.await()
+                repeat(recorded) { usage.screen("s$it") }
+            }.apply { start() }
+            go.countDown()
+            Thread.sleep((round % 5).toLong())
+            usage.close(Duration.ofSeconds(5))
+            screens.join()
+
+            val file = File(dir, "logduck-usage-queue.json")
+            val onDisk = if (file.exists()) Json.parseToJsonElement(file.readText()).jsonArray.size else 0
+            assertEquals(recorded, sink.hits().size + onDisk + dropped.get(), "round $round, disk $withDisk")
+            dir.deleteRecursively()
+        }
+    }
+
+    // -- FileUsageStorage ----------------------------------------------------
+
+    @Test
+    fun `a corrupt storage file is replaced with a warning, never thrown`() {
+        val dir = Files.createTempDirectory("logduck-usage").toFile()
+        try {
+            File(dir, "logduck-usage.properties").writeText("logduck.installed=\\uZZZZ\n")
+            val warnings = mutableListOf<String>()
+            val storage = FileUsageStorage(dir) { message, _ -> warnings += message }
+
+            assertNull(storage.get("logduck.installed"))
+            assertEquals(1, warnings.size, warnings.toString())
+
+            storage.put("logduck.installed", "1")
+            assertEquals("1", FileUsageStorage(dir, quiet).get("logduck.installed"))
+            assertFalse(File(dir, "logduck-usage.properties.tmp").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `FileUsageStorage reads nothing until first asked`() {
+        val dir = Files.createTempDirectory("logduck-usage").toFile()
+        try {
+            val file = File(dir, "logduck-usage.properties")
+            val storage = FileUsageStorage(dir, quiet)
+            file.writeText("logduck.installid=abc\n")
+            assertEquals("abc", storage.get("logduck.installid"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     // -- appId ----------------------------------------------------------------
 
     @Test

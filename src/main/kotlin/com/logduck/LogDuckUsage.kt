@@ -36,12 +36,19 @@ public interface UsageStorage {
     public fun remove(key: String)
 }
 
-/** A [UsageStorage] in a properties file inside [dir], for a plain JVM. */
-public class FileUsageStorage(dir: File) : UsageStorage {
+/**
+ * A [UsageStorage] in a properties file inside [dir], for a plain JVM.
+ *
+ * Nothing touches the disk until the SDK's background thread first asks for a
+ * value, and nothing it does throws: a file it cannot read is logged to
+ * [logger] and replaced, and a failed write is logged and kept in memory.
+ */
+public class FileUsageStorage @JvmOverloads constructor(
+    dir: File,
+    private val logger: LogDuckLogger = StderrLogger,
+) : UsageStorage {
     private val file = File(dir, "logduck-usage.properties")
-    private val properties = Properties().apply {
-        if (file.exists()) file.inputStream().use(::load)
-    }
+    private val properties by lazy(::load)
 
     @Synchronized
     override fun get(key: String): String? = properties.getProperty(key)
@@ -57,10 +64,40 @@ public class FileUsageStorage(dir: File) : UsageStorage {
         if (properties.remove(key) != null) save()
     }
 
-    private fun save() {
-        file.parentFile?.mkdirs()
-        file.outputStream().use { properties.store(it, null) }
+    private fun load(): Properties {
+        val loaded = Properties()
+        if (!file.exists()) return loaded
+        return try {
+            file.inputStream().use(loaded::load)
+            loaded
+        } catch (error: Exception) {
+            logger.warn("usage: $file is unreadable; starting with empty storage", error)
+            Properties()
+        }
     }
+
+    private fun save() {
+        try {
+            file.parentFile?.mkdirs()
+            val temp = File(file.parentFile, "${file.name}.tmp")
+            temp.outputStream().use { properties.store(it, null) }
+            replace(temp, file)
+        } catch (error: Exception) {
+            logger.warn("usage: could not save $file", error)
+        }
+    }
+}
+
+/**
+ * Moves [temp] over [target] in one step, so a crash mid-write leaves either
+ * the old file or the new one, never a truncated one. A rename within one
+ * directory is atomic on Android and every Unix; Windows refuses to rename
+ * over an existing file, hence the second try.
+ */
+internal fun replace(temp: File, target: File) {
+    if (temp.renameTo(target)) return
+    target.delete()
+    if (!temp.renameTo(target)) throw IOException("could not replace $target")
 }
 
 /**
@@ -176,6 +213,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private var opened = false
     private var persisted = false
     private var warnedRefused = false
+    private var finalFlushDone = false
 
     /** No send before this: the server answered 429 (or sent Retry-After). */
     private var notBefore: Instant? = null
@@ -204,7 +242,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         val at = options.clock.instant()
         val screen = name.trim().take(SCREEN_LIMIT)
         if (screen.isEmpty()) return
-        submit {
+        submit(hit = true) {
             val previousScreen = (previous ?: lastScreen)?.take(SCREEN_LIMIT)
             lastScreen = screen
             enqueue("screen.view", at) {
@@ -220,7 +258,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      */
     public fun open() {
         val at = options.clock.instant()
-        submit {
+        submit(hit = true) {
             if (opened) return@submit
             opened = true
             if (storage.get(INSTALLED_KEY) == null) {
@@ -238,7 +276,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      */
     public fun foreground() {
         val at = options.clock.instant()
-        submit {
+        submit(hit = true) {
             val since = backgroundedAt ?: return@submit
             if (Duration.between(since, at) >= SESSION_TIMEOUT) {
                 sessionId = randomId()
@@ -255,7 +293,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      */
     public fun background() {
         val at = options.clock.instant()
-        submit {
+        submit(hit = true) {
             backgroundedAt = at
             enqueue("app.background", at)
             cancelTimer()
@@ -313,8 +351,10 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      * Sends what is queued and stops the background thread, waiting up to
      * [timeout] (2 seconds by default) for that last send so a plain JVM does
      * not exit before it.
-     * Hits it could not send stay in `queueDir`, when set. Later calls do
-     * nothing.
+     * With `queueDir` set, the queue is written to disk before that send, so
+     * hits survive even when the process exits while it is still running.
+     * A hit recorded once close() has begun is saved there too, or, without
+     * `queueDir`, dropped with a warning. Later calls do nothing.
      */
     @JvmOverloads
     public fun close(timeout: Duration = CLOSE_TIMEOUT) {
@@ -322,7 +362,10 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         try {
             executor.execute {
                 cancelTimer()
+                // On disk before the send, in case the process exits during it.
+                saveQueue()
                 sendBatches(background = false)
+                finalFlushDone = true
             }
         } catch (_: RejectedExecutionException) {
         }
@@ -344,8 +387,12 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
     // -- the queue -----------------------------------------------------------
 
-    private fun submit(task: () -> Unit) {
-        if (closed.get()) return
+    /** [hit]: whether [task] records a hit, which must not vanish without a word. */
+    private fun submit(hit: Boolean = false, task: () -> Unit) {
+        if (closed.get()) {
+            if (hit) warn("a hit was dropped: close() was called")
+            return
+        }
         try {
             executor.execute {
                 try {
@@ -356,6 +403,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
             }
         } catch (_: RejectedExecutionException) {
             // Closed concurrently.
+            if (hit) warn("a hit was dropped: close() was called")
         }
     }
 
@@ -384,6 +432,17 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
             },
         )
         while (queue.size > QUEUE_LIMIT) queue.removeFirst()
+
+        // Recorded after close()'s final send: nothing will send it now.
+        if (finalFlushDone) {
+            if (queueFile != null) {
+                saveQueue()
+            } else {
+                queue.removeLast()
+                warn("a hit was dropped: it arrived after close() had sent the queue")
+            }
+            return
+        }
 
         // In the background only background() itself sends, once.
         if (backgroundedAt != null) return
@@ -579,15 +638,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                 // queue, so a crash mid-write never leaves a truncated file.
                 val temp = File(file.parentFile, "${file.name}.tmp")
                 temp.writeText(json.encodeToString(JsonArray.serializer(), JsonArray(queue.toList())))
-                // A rename within one directory is atomic on Android and every
-                // Unix. java.nio.file.Files.move would say so explicitly, but
-                // it needs API 26 and is outside default core-library
-                // desugaring; File.renameTo is everywhere. Windows refuses to
-                // rename over an existing file, hence the second try.
-                if (!temp.renameTo(file)) {
-                    file.delete()
-                    if (!temp.renameTo(file)) throw IOException("could not replace $file")
-                }
+                replace(temp, file)
                 persisted = true
             }
         } catch (error: IOException) {
