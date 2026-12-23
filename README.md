@@ -62,7 +62,6 @@ Only `apiKey` and `source` are required. The values below are the defaults you
 get by omitting each one.
 
 ```kotlin
-import com.logduck.HttpUrlConnectionTransport
 import com.logduck.LogDuckClient
 import com.logduck.LogDuckEvent
 import com.logduck.LogDuckOptions
@@ -77,10 +76,11 @@ val logduck = LogDuckClient(
         throwOnError = false,                       // optional, default false — true throws instead of returning null
         retryEnabled = true,                        // optional, default true  — retry once on 5xx, network errors and 429
         maxRetryDelay = Duration.ofSeconds(10),     // optional, default 10s   — never block your caller longer than this
-        timeout = Duration.ofSeconds(30),           // optional, default 30s   — total per attempt; with the retry, at most ~2x + 1s
-        baseUrl = "https://api.logduck.com",        // optional — override only for a self-hosted deployment
+        timeout = Duration.ofSeconds(30),           // optional, default 30s   — total per attempt; 0 means no limit
+        baseUrl = "https://api.logduck.com",        // optional — https only (http for localhost); for self-hosting
     ),
-    transport = HttpUrlConnectionTransport(),       // optional — swap the HTTP layer, e.g. for OkHttp
+    // transport = MyOkHttpTransport(),         // optional — swap the HTTP layer; the default is
+                                                //   HttpUrlConnectionTransport(options.timeout)
     logger = StderrLogger,                          // optional, default StderrLogger — see Logging below
 )
 
@@ -179,8 +179,11 @@ server's error code. Its message is the server's when the response has one.
 | 429 | `RATE_LIMIT_ERROR` | Per-key rate limit; `retryAfter` says when |
 | 429 | `EVENT_CAP_EXCEEDED` | The project's monthly event cap is reached; `retryAfter` is the time to the reset, or `null` if unknown |
 
-Problems the SDK catches before sending — a field too long, `data` over 56 KiB
-— fail the same way, with status 400 and no `code`.
+Problems the SDK catches before sending — a field too long, `data` over 56 KiB,
+an API key that is empty or holds a control character, a `baseUrl` that is not
+https (plain http is allowed for localhost only) — fail the same way, with status
+400 and no `code`, and are never retried. A whole request body over 64 KiB is
+refused before sending too, with status 413 and `PAYLOAD_TOO_LARGE`.
 
 ## Retries and rate limits
 
@@ -201,10 +204,15 @@ that raw HTTP does not — the endpoint *requires* the header (16–36 character
 | 5xx, network failure, timeout | retried once after 1 second |
 | 429 | retried once after the server's `Retry-After`, but only if that fits inside `maxRetryDelay` |
 | 429 `EVENT_CAP_EXCEEDED` | never retried — nothing is accepted until the billing cycle resets |
-| Any other 4xx | never retried — it will fail identically the second time |
+| Any other non-2xx (4xx, 3xx) | never retried — it will fail identically the second time |
 
-`timeout` bounds each attempt as a whole. Cancelling the calling coroutine
-cancels the send.
+`timeout` bounds each attempt as a whole. A send never blocks longer than
+`timeout + maxRetryDelay` (40 s by default): the retry is attempted only when
+its wait fits in what is left, and gets only the remainder. Running out is
+reported as a timeout. Cancelling the calling coroutine cancels the send.
+
+A transport you pass yourself owns its own timeouts: the client stops waiting
+after `timeout`, but the request runs on until the transport ends it.
 
 The server rate-limits each API key in fixed one-minute windows, so `Retry-After`
 can be as much as 60 seconds. Blocking your caller that long is rarely
@@ -321,8 +329,9 @@ usage.screen("Checkout")
 The SDK has no Android dependency, so it installs no hooks of its own — the
 observer above is the wiring. On a plain JVM, use `FileUsageStorage(dir)` and
 call `usage.close()` before exiting: it sends what is queued, waiting up to 2
-seconds (`close(timeout)` to change that). Hits are labelled `platform`
-`android` there too.
+seconds (`close(timeout)` to change that). With `queueDir` set the queue is on
+disk before that send starts, so hits survive a JVM that exits mid-send. Hits are
+labelled `platform` `android` there too.
 
 **What is sent.** `screen.view` (with `screen`, and `previousscreen` from the
 call before), `app.install` (once ever), `app.open` (once per process),
@@ -420,7 +429,7 @@ deliberate rather than accidental.
 
 Releases are published by CI to Maven Central. Bump `version` in
 `build.gradle.kts` **and** `SDK_VERSION` in `LogDuckClient.kt`, commit, then
-`git tag v1.1.0 && git push origin v1.1.0`. The workflow refuses the release if
+`git tag v1.2.0 && git push origin v1.2.0`. The workflow refuses the release if
 any of the three disagree, or if the version already exists on Central.
 
 ## License

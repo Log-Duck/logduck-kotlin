@@ -15,11 +15,22 @@ All notable changes to this SDK. The format follows
 - `LogDuckUsage.close(timeout)`; `close()` now waits up to 2 seconds for the
   final send.
 - `LogDuckUsage.screen(name)` is callable from Java without `previous`.
+- `FileUsageStorage(dir, logger)`, for where its warnings go.
+- `LogDuckException.PAYLOAD_TOO_LARGE`.
 
 ### Changed
 
 - `timeout` is the total for one attempt, not a connect timeout plus a
-  per-read timeout.
+  per-read timeout, and a whole send, retry and waits included, never takes
+  longer than `timeout + maxRetryDelay` (40 s by default). It could take
+  about 70 s before. A zero or negative `timeout` means no limit.
+- The API key is trimmed. An empty key, a key with a control character in it,
+  and a `baseUrl` that is not https (http is allowed for localhost only) fail
+  every send locally, are never retried, and are reported by
+  `validateConfiguration()`.
+- A request body over 64 KiB is refused before sending, with status 413 and
+  code `PAYLOAD_TOO_LARGE`.
+- A 1xx or 3xx response is not retried.
 - Error messages are the server's when the response has one; 401, 403 and 413
   have clearer defaults.
 - Usage hits are batched by size (64 KiB) as well as count. A 413 splits the
@@ -43,8 +54,14 @@ All notable changes to this SDK. The format follows
   with a 60-second `retryAfter`. It is never retried, and `retryAfter` is the
   time to the reset, or `null` when unknown.
 - Cancelling the calling coroutine could return `null` instead of cancelling.
-- The usage offline queue no longer uses `Files.move`, which needs API 26 and
-  falls outside default core-library desugaring.
+- `LogDuckUsage.close()` lost every queued hit when the JVM exited during
+  the final send: the queue is now written to `queueDir` before that send.
+  A hit recorded while `close()` runs is saved there too, or dropped with a
+  warning, never silently.
+- `FileUsageStorage` threw from its constructor on an unreadable file. It now
+  reads on the SDK's thread, starts empty with a warning when the file is
+  corrupt, and writes through a temporary file and a rename, as the offline
+  queue does, so a crash mid-write cannot truncate it.
 
 ## [1.1.0] - 2026-10-31
 
