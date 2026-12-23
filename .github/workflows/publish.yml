@@ -1,6 +1,6 @@
 # Publishes the library to Maven Central.
 #
-#   git tag v1.1.0 && git push origin v1.1.0
+#   git tag vX.Y.Z && git push origin vX.Y.Z
 #
 # Maven Central is the strictest of the registries this SDK family publishes
 # to. Before the first release it needs, one time:
@@ -39,12 +39,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
 
       - name: Resolve and check the version
         id: version
@@ -64,13 +64,16 @@ jobs:
             exit 1
           fi
 
-          # A manual run has no tag to check against.
-          if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME#v}"
-            if [[ "$tag" != "$v" ]]; then
-              echo "::error::Tag says $tag but the build says $v. Bump the source and re-tag."
-              exit 1
-            fi
+          # A manual run too must be on the release tag, so what is published
+          # is always exactly what a v* tag names.
+          if [[ "${{ github.ref_type }}" != "tag" || "$GITHUB_REF_NAME" != v* ]]; then
+            echo "::error::Publish only from a v* tag (got ${{ github.ref_type }} $GITHUB_REF_NAME). Run it with --ref vX.Y.Z."
+            exit 1
+          fi
+          tag="${GITHUB_REF_NAME#v}"
+          if [[ "$tag" != "$v" ]]; then
+            echo "::error::Tag says $tag but the build says $v. Bump the source and re-tag."
+            exit 1
           fi
 
           echo "Publishing version $v"
