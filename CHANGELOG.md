@@ -4,7 +4,7 @@ All notable changes to this SDK. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] - Unreleased
+## [1.2.0] - 2026-12-23
 
 ### Added
 
@@ -30,7 +30,9 @@ All notable changes to this SDK. The format follows
   `validateConfiguration()`.
 - A request body over 64 KiB is refused before sending, with status 413 and
   code `PAYLOAD_TOO_LARGE`.
-- A 1xx or 3xx response is not retried.
+- A 1xx or 3xx response is not retried, and a redirect is not followed, so the
+  API key is never passed on to another address.
+- `LogDuckUsage` trims its key.
 - Error messages are the server's when the response has one; 401, 403 and 413
   have clearer defaults.
 - Usage hits are batched by size (64 KiB) as well as count. A 413 splits the
@@ -75,6 +77,6 @@ First release on Maven Central: events with the flat CloudEvents wire names
 (`sessionid`) and a `message` field, one retry on 5xx, network failures and
 short rate limits, and a Java-callable API.
 
-[1.2.0]: https://github.com/Log-Duck/logduck-kotlin/compare/v1.1.0...HEAD
+[1.2.0]: https://github.com/Log-Duck/logduck-kotlin/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Log-Duck/logduck-kotlin/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Log-Duck/logduck-kotlin/releases/tag/v1.0.0

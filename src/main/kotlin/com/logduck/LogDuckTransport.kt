@@ -51,6 +51,9 @@ public class HttpUrlConnectionTransport(
         return try {
             connection.requestMethod = "POST"
             connection.doOutput = true
+            // The API never redirects, and following one would hand X-API-Key
+            // to wherever it points.
+            connection.instanceFollowRedirects = false
             // 0 is HttpURLConnection's "no limit", which is what a zero,
             // negative or too-long timeout means everywhere in this SDK.
             val millis = LogDuckClient.asLimit(timeout)?.toInt() ?: 0

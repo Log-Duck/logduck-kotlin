@@ -497,6 +497,42 @@ class LogDuckUsageTest {
         assertEquals(listOf("screen.view", "app.background"), transport.hits().map { it.text("type") })
     }
 
+    @Test
+    fun `an absurd Retry-After holds sends instead of overflowing`() {
+        val clock = MovableClock(now)
+        val usage = usage(clock = clock)
+        transport.status = 429
+        transport.headers = mapOf("Retry-After" to Long.MAX_VALUE.toString())
+        usage.screen("Home")
+        usage.flushNow()
+
+        transport.status = 204
+        transport.requests.clear()
+        clock.at = now.plus(Duration.ofDays(30))
+        usage.flushNow()
+        assertTrue(transport.requests.isEmpty(), "sent during the Retry-After window")
+
+        clock.at = now.plus(Duration.ofDays(31))
+        usage.flushNow()
+        assertEquals(1, transport.requests.size)
+    }
+
+    @Test
+    fun `the key is trimmed`() {
+        val usage = LogDuckUsage(
+            LogDuckUsageOptions(
+                key = " ld_client\n",
+                appId = "com.example.app",
+                flushInterval = Duration.ofHours(1),
+                transport = transport,
+                logger = quiet,
+            ),
+        )
+        usage.screen("Home")
+        usage.flushNow()
+        assertTrue(transport.requests.single().body.startsWith("""{"key":"ld_client","""))
+    }
+
     // -- close ----------------------------------------------------------------
 
     @Test

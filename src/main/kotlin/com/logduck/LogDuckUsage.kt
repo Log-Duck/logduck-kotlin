@@ -183,6 +183,9 @@ public class LogDuckUsageOptions @JvmOverloads constructor(
  */
 public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private val url = "${options.baseUrl.trimEnd('/')}/v1/usage"
+
+    /** Trimmed, as the events client does: a trailing newline would get every hit refused. */
+    private val key = options.key.trim()
     private val userAgent = "LogDuck-Kotlin/${LogDuckClient.SDK_VERSION}"
     private val json = Json
     private val storage: UsageStorage = options.storage ?: MemoryStorage()
@@ -222,7 +225,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private val bodyOverhead: Int by lazy { utf8Size(body(emptyList())) }
 
     init {
-        if (options.key.isEmpty()) warn("no key configured - every request will be refused")
+        if (key.isEmpty()) warn("no key configured - every request will be refused")
         if (options.appId.isEmpty()) warn("no appId configured - hits cannot be attributed")
         if (options.appId.length > HOST_LIMIT) warn("appId is longer than $HOST_LIMIT characters - it is cut to fit")
         submit {
@@ -550,7 +553,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private fun body(batch: List<JsonObject>): String = json.encodeToString(
         JsonObject.serializer(),
         buildJsonObject {
-            put("key", options.key)
+            put("key", key)
             put("hits", JsonArray(batch))
         },
     )
@@ -596,7 +599,8 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                         } else {
                             RetryPolicy.parseRetryAfterOrNull(retryAfterHeader)
                         }
-                        wait?.let { notBefore = options.clock.instant().plus(it) }
+                        // Capped, because an absurd header would overflow Instant.
+                        wait?.let { notBefore = options.clock.instant().plus(minOf(it, MAX_HOLD)) }
                         return Outcome.Failed
                     }
                     if (!warnedRefused) {
@@ -696,6 +700,9 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         const val INSTALL_ID_KEY = "logduck.installid"
         const val INSTALLED_KEY = "logduck.installed"
         val SESSION_TIMEOUT: Duration = Duration.ofMinutes(30)
+
+        /** The longest `Retry-After` honoured. */
+        val MAX_HOLD: Duration = Duration.ofDays(31)
         private val DIMENSION_KEY = Regex("^[a-z][a-z0-9_]{0,63}$")
 
         // Copied from RESERVED_DIMENSION_KEYS in the LogDuck server's

@@ -52,6 +52,19 @@ class HttpUrlConnectionTransportTest {
         server.stop(0)
     }
 
+    @Test
+    fun `a redirect is reported, not followed`() {
+        respond = { exchange ->
+            exchange.responseHeaders.add("Location", "$baseUrl/v1/events?moved")
+            respondWith(exchange, 302, "")
+        }
+        val response = HttpUrlConnectionTransport().perform(
+            TransportRequest("$baseUrl/v1/events", mapOf("X-API-Key" to "ld_test"), "{}"),
+        )
+        assertEquals(302, response.status)
+        assertEquals(1, received.size)
+    }
+
     private fun accept(exchange: HttpExchange) {
         val payload =
             """{"success":true,"eventId":"evt_live","time":"2026-08-02T09:00:00.000Z"}"""
