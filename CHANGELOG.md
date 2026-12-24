@@ -4,7 +4,9 @@ All notable changes to this SDK. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.2.0] - 2026-12-23
+## [1.2.0-beta.1] - 2026-12-23
+
+The first beta. Until 1.2.0, a new beta may contain breaking changes; this file lists them.
 
 ### Added
 
@@ -77,6 +79,6 @@ First release on Maven Central: events with the flat CloudEvents wire names
 (`sessionid`) and a `message` field, one retry on 5xx, network failures and
 short rate limits, and a Java-callable API.
 
-[1.2.0]: https://github.com/Log-Duck/logduck-kotlin/compare/v1.1.0...v1.2.0
+[1.2.0-beta.1]: https://github.com/Log-Duck/logduck-kotlin/compare/v1.1.0...v1.2.0-beta.1
 [1.1.0]: https://github.com/Log-Duck/logduck-kotlin/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Log-Duck/logduck-kotlin/releases/tag/v1.0.0

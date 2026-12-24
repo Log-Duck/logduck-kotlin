@@ -6,9 +6,12 @@ from your app and get notified about the ones that matter.
 Runs on Java 11 or newer, and on Android with **minSdk 26** (the API uses
 `java.time`). Kotlin callers need Kotlin 2.1 or newer.
 
+> **Beta.** The API may still change: until 1.2.0, a new beta may contain breaking
+> changes. The [changelog](CHANGELOG.md) lists them.
+
 ```kotlin
 dependencies {
-    implementation("com.logduck:logduck:1.2.0")
+    implementation("com.logduck:logduck:1.2.0-beta.1")
 }
 ```
 
@@ -429,7 +432,7 @@ deliberate rather than accidental.
 
 Releases are published by CI to Maven Central. Bump `version` in
 `build.gradle.kts` **and** `SDK_VERSION` in `LogDuckClient.kt`, commit, then
-`git tag v1.2.0 && git push origin v1.2.0`. The workflow refuses the release if
+`git tag vX.Y.Z && git push origin vX.Y.Z`. The workflow refuses the release if
 any of the three disagree, or if the version already exists on Central.
 
 ## License
