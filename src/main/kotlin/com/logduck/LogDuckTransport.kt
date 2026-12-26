@@ -34,7 +34,7 @@ public fun interface LogDuckTransport {
  *
  * Its [timeout] is its own: connect and read timeouts on the connection, which
  * end an attempt the client has already stopped waiting for. [LogDuckClient]
- * builds one from [LogDuckOptions.timeout]; pass the same value when you build
+ * builds one from its own `timeout`; pass the same value when you build
  * one yourself.
  *
  * Built on [HttpURLConnection] rather than `java.net.http.HttpClient` so the

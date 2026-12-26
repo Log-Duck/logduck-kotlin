@@ -23,11 +23,8 @@ the event.
 ```kotlin
 import com.logduck.LogDuckClient
 import com.logduck.LogDuckEvent
-import com.logduck.LogDuckOptions
 
-val logduck = LogDuckClient(
-    LogDuckOptions(apiKey = System.getenv("LOGDUCK_API_KEY"), source = "checkout-api")
-)
+val logduck = LogDuckClient(apiKey = System.getenv("LOGDUCK_API_KEY"), source = "checkout-api")
 
 logduck.send(LogDuckEvent(type = "order.placed"))
 ```
@@ -42,12 +39,9 @@ fields:
 ```java
 import com.logduck.LogDuckClient;
 import com.logduck.LogDuckEvent;
-import com.logduck.LogDuckOptions;
 import java.util.Map;
 
-LogDuckClient logduck = new LogDuckClient(
-    new LogDuckOptions(System.getenv("LOGDUCK_API_KEY"), "checkout-api")
-);
+LogDuckClient logduck = new LogDuckClient(System.getenv("LOGDUCK_API_KEY"), "checkout-api");
 
 logduck.sendAsync(
     LogDuckEvent.builder("order.placed")
@@ -67,25 +61,21 @@ get by omitting each one.
 ```kotlin
 import com.logduck.LogDuckClient
 import com.logduck.LogDuckEvent
-import com.logduck.LogDuckOptions
 import com.logduck.StderrLogger
 import java.time.Duration
 import java.time.Instant
 
 val logduck = LogDuckClient(
-    options = LogDuckOptions(
-        apiKey = System.getenv("LOGDUCK_API_KEY"),  // required — your key, starts with `ld_`
-        source = "checkout-api",                    // required — which app sent this, max 200 chars
-        throwOnError = false,                       // optional, default false — true throws instead of returning null
-        retryEnabled = true,                        // optional, default true  — retry once on 5xx, network errors and 429
-        maxRetryDelay = Duration.ofSeconds(10),     // optional, default 10s   — never block your caller longer than this
-        timeout = Duration.ofSeconds(30),           // optional, default 30s   — total per attempt; 0 means no limit
-        baseUrl = "https://api.logduck.com",        // optional — https only (http for localhost); for self-hosting
-        userId = null,                              // optional — user id for events without one, see The end user
-    ),
-    // transport = MyOkHttpTransport(),         // optional — swap the HTTP layer; the default is
-                                                //   HttpUrlConnectionTransport(options.timeout)
-    logger = StderrLogger,                          // optional, default StderrLogger — see Logging below
+    apiKey = System.getenv("LOGDUCK_API_KEY"),  // required — your key, starts with `ld_`
+    source = "checkout-api",                    // required — which app sent this, max 200 chars
+    userId = null,                              // optional — user id for events without one, see The end user
+    throwOnError = false,                       // optional — true throws instead of returning null
+    retryEnabled = true,                        // optional — retry once on 5xx, network errors and 429
+    maxRetryDelay = Duration.ofSeconds(10),     // optional — longest wait for a 429's Retry-After
+    timeout = Duration.ofSeconds(30),           // optional — total per attempt; 0 means no limit
+    baseUrl = "https://api.logduck.com",        // optional — https only (http for localhost); for self-hosting
+    // transport = MyOkHttpTransport(),         // optional — swap the HTTP layer
+    logger = StderrLogger,                      // optional — see Logging below
 )
 
 logduck.send(
@@ -139,7 +129,7 @@ logduck.send(
 )
 ```
 
-**`userId`** is your own id for the person. Use an opaque id, not an email address. In an app with one signed-in user, set the default instead: `logduck.userId = "user_42"` at sign-in and `logduck.userId = null` at sign-out. It is also an option, `LogDuckOptions(userId = …)`. It applies to every event that sets none of its own; an empty `userId` on an event sends no user id. Leave the default unset on a server that handles several users. It is separate from `identify` on the usage client.
+**`userId`** is your own id for the person. Use an opaque id, not an email address. In an app with one signed-in user, set the default instead: `logduck.userId = "user_42"` at sign-in and `logduck.userId = null` at sign-out. You can also pass it to the constructor. It applies to every event that sets none of its own; an empty `userId` on an event sends no user id. Leave the default unset on a server that handles several users. It is separate from `identify` on the usage client.
 
 **Where the user is.** An event from your server is otherwise placed where the server is. Send one of these:
 
@@ -170,15 +160,12 @@ would never run:
 import com.logduck.LogDuckClient
 import com.logduck.LogDuckEvent
 import com.logduck.LogDuckException
-import com.logduck.LogDuckOptions
 import java.time.Instant
 
 val logduck = LogDuckClient(
-    LogDuckOptions(
-        apiKey = System.getenv("LOGDUCK_API_KEY"),
-        source = "checkout-api",
-        throwOnError = true,      // required, or the catch below never fires
-    )
+    apiKey = System.getenv("LOGDUCK_API_KEY"),
+    source = "checkout-api",
+    throwOnError = true,      // required, or the catch below never fires
 )
 
 // Your own queue — the SDK does not provide one.
@@ -319,7 +306,6 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import com.logduck.LogDuckUsage
-import com.logduck.LogDuckUsageOptions
 import com.logduck.UsageStorage
 import java.io.File
 
@@ -330,19 +316,17 @@ class App : Application() {
         super.onCreate()
         val prefs = getSharedPreferences("logduck", MODE_PRIVATE)
         usage = LogDuckUsage(
-            LogDuckUsageOptions(
-                key = "ld_...",                          // required — a client key
-                appId = packageName,                     // required — sent as `host`
-                storage = object : UsageStorage {        // keeps the install flag and install id
-                    override fun get(key: String) = prefs.getString(key, null)
-                    override fun put(key: String, value: String) = prefs.edit().putString(key, value).apply()
-                    override fun remove(key: String) = prefs.edit().remove(key).apply()
-                },
-                appVersion = BuildConfig.VERSION_NAME,
-                osVersion = "Android ${Build.VERSION.RELEASE}",  // reads like iOS's "iOS 17.5"
-                queueDir = File(filesDir, "logduck"),   // optional — keeps unsent hits across launches
-                // userId = "user_42",                   // optional — the signed-in user, if known at launch
-            )
+            key = "ld_...",                          // required — a client key
+            appId = packageName,                     // required — sent as `host`
+            storage = object : UsageStorage {        // keeps the install flag and install id
+                override fun get(key: String) = prefs.getString(key, null)
+                override fun put(key: String, value: String) = prefs.edit().putString(key, value).apply()
+                override fun remove(key: String) = prefs.edit().remove(key).apply()
+            },
+            appVersion = BuildConfig.VERSION_NAME,
+            osVersion = "Android ${Build.VERSION.RELEASE}",  // reads like iOS's "iOS 17.5"
+            queueDir = File(filesDir, "logduck"),   // optional — keeps unsent hits across launches
+            // userId = "user_42",                   // optional — the signed-in user, if known at launch
         )
         usage.open()
 
@@ -390,9 +374,9 @@ usage.identify("user_42") // at sign-in: sends `userid` and `loggedin`; stores n
 usage.clearIdentity()     // at sign-out: forgets the user id
 ```
 
-When you know the signed-in user at launch, set `userId` in
-`LogDuckUsageOptions` instead of calling `identify`: every hit is then linked to
-them, `app.open` included.
+When you know the signed-in user at launch, pass `userId` to the constructor
+instead of calling `identify`: every hit is then linked to them, `app.open`
+included.
 
 Hits waiting in `queueDir` hold the install ID and user ID they were recorded
 with until they are sent; withdrawing consent strips the install ID from them.
@@ -413,7 +397,6 @@ to touch the network:
 
 ```kotlin
 import com.logduck.LogDuckClient
-import com.logduck.LogDuckOptions
 import com.logduck.LogDuckTransport
 import com.logduck.TransportResponse
 
@@ -426,7 +409,8 @@ val stub = LogDuckTransport { _ ->
 }
 
 val logduck = LogDuckClient(
-    LogDuckOptions(apiKey = "ld_test", source = "tests"),
+    apiKey = "ld_test",
+    source = "tests",
     transport = stub,
 )
 ```
@@ -437,13 +421,13 @@ Warnings go to stderr by default. Pass any `LogDuckLogger` to redirect them:
 
 ```kotlin
 import com.logduck.LogDuckClient
-import com.logduck.LogDuckOptions
 import org.slf4j.LoggerFactory
 
 val log = LoggerFactory.getLogger("logduck")
 
 val logduck = LogDuckClient(
-    LogDuckOptions(apiKey = System.getenv("LOGDUCK_API_KEY"), source = "checkout-api"),
+    apiKey = System.getenv("LOGDUCK_API_KEY"),
+    source = "checkout-api",
     logger = { message, error -> log.warn(message, error) },
 )
 ```

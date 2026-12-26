@@ -101,79 +101,11 @@ internal fun replace(temp: File, target: File) {
 }
 
 /**
- * Configuration for [LogDuckUsage].
- *
- * `@JvmOverloads` so a Java caller can pass only the required arguments.
- */
-public class LogDuckUsageOptions @JvmOverloads constructor(
-    /**
-     * A **client** key (`ld_...`) with "allow requests without an origin"
-     * switched on in the dashboard — an app sends no `Origin` header.
-     */
-    public val key: String,
-
-    /**
-     * The app identifier, e.g. the Android application id. Sent as `host`,
-     * cut to the server's 253 characters.
-     */
-    public val appId: String,
-
-    /**
-     * Keeps the install id and the installed flag across launches. `null`
-     * keeps them in memory, so `app.install` is then sent on every launch.
-     */
-    public val storage: UsageStorage? = null,
-
-    /** Your app's version name, e.g. `BuildConfig.VERSION_NAME`. */
-    public val appVersion: String? = null,
-
-    /** The OS version, e.g. `Build.VERSION.RELEASE`. */
-    public val osVersion: String? = null,
-
-    /**
-     * Attached to every hit: at most ten lowercase keys with values of at most
-     * 256 characters. Never an identifier.
-     */
-    public val dimensions: Map<String, String>? = null,
-
-    /**
-     * Where hits that could not be sent wait for the next launch (at most 500,
-     * oldest dropped). `null` keeps them in memory only.
-     */
-    public val queueDir: File? = null,
-
-    /** API base URL. Override only for a self-hosted deployment or in tests. */
-    public val baseUrl: String = "https://api.logduck.com",
-
-    /** How long hits wait to be batched before a flush. */
-    public val flushInterval: Duration = Duration.ofSeconds(1),
-
-    /** Retry a foreground flush once on 5xx and network errors. */
-    public val retryEnabled: Boolean = true,
-
-    /** How hits are sent. */
-    public val transport: LogDuckTransport = HttpUrlConnectionTransport(),
-
-    /** Where warnings go. */
-    public val logger: LogDuckLogger = StderrLogger,
-
-    /** Injected for tests. */
-    public val clock: Clock = Clock.systemUTC(),
-
-    /**
-     * Your own id for the signed-in user, when you know it at launch: every
-     * hit is linked to it, `app.open` included. For a sign-in that happens
-     * later, use [LogDuckUsage.identify].
-     */
-    public val userId: String? = null,
-)
-
-/**
  * The usage surface for a native app: screen views and app lifecycle, for the
  * dashboard's Site tab. Hits are never events — no push, no webhooks, no alerts.
  *
  * ```kotlin
- * val usage = LogDuckUsage(LogDuckUsageOptions(key = "ld_...", appId = "com.example.app"))
+ * val usage = LogDuckUsage(key = "ld_...", appId = "com.example.app")
  * usage.open()
  * usage.screen("Checkout")
  * ```
@@ -187,16 +119,74 @@ public class LogDuckUsageOptions @JvmOverloads constructor(
  *
  * Android: needs minSdk 26 (it uses `java.time`).
  */
-public class LogDuckUsage(private val options: LogDuckUsageOptions) {
-    private val url = "${options.baseUrl.trimEnd('/')}/v1/usage"
+public class LogDuckUsage internal constructor(
+    key: String,
+    appId: String,
+    userId: String?,
+    storage: UsageStorage?,
+    private val appVersion: String?,
+    private val osVersion: String?,
+    queueDir: File?,
+    dimensions: Map<String, String>?,
+    baseUrl: String,
+    private val transport: LogDuckTransport,
+    private val logger: LogDuckLogger,
+    private val flushInterval: Duration,
+    private val retryEnabled: Boolean,
+    private val clock: Clock,
+) {
+    /**
+     * Creates the tracker. Only [key] and [appId] are required.
+     *
+     * @param key A **client** key (`ld_...`) with "allow requests without an
+     *   origin" switched on in the dashboard: an app sends no `Origin` header.
+     * @param appId The app identifier, e.g. the Android application id. Sent as
+     *   `host`, cut to the server's 253 characters.
+     * @param userId Your own id for the signed-in user, when you know it at
+     *   launch: every hit is linked to it, `app.open` included. For a sign-in
+     *   that happens later, use [identify].
+     * @param storage Keeps the install id and the installed flag across
+     *   launches. `null` keeps them in memory, so `app.install` is then sent on
+     *   every launch.
+     * @param appVersion Your app's version name, e.g. `BuildConfig.VERSION_NAME`.
+     * @param osVersion The OS version, e.g. `Build.VERSION.RELEASE`.
+     * @param queueDir Where hits that could not be sent wait for the next launch
+     *   (at most 500, oldest dropped). `null` keeps them in memory only.
+     * @param dimensions Attached to every hit: at most ten lowercase keys with
+     *   values of at most 256 characters. Never an identifier.
+     * @param baseUrl Override only for a self-hosted deployment or in tests.
+     * @param transport Swap the HTTP layer, mainly for tests.
+     * @param logger Where warnings go.
+     */
+    @JvmOverloads
+    public constructor(
+        key: String,
+        appId: String,
+        userId: String? = null,
+        storage: UsageStorage? = null,
+        appVersion: String? = null,
+        osVersion: String? = null,
+        queueDir: File? = null,
+        dimensions: Map<String, String>? = null,
+        baseUrl: String = "https://api.logduck.com",
+        transport: LogDuckTransport = HttpUrlConnectionTransport(),
+        logger: LogDuckLogger = StderrLogger,
+    ) : this(
+        key, appId, userId, storage, appVersion, osVersion, queueDir, dimensions, baseUrl, transport, logger,
+        flushInterval = Duration.ofSeconds(1),
+        retryEnabled = true,
+        clock = Clock.systemUTC(),
+    )
+
+    private val url = "${baseUrl.trimEnd('/')}/v1/usage"
 
     /** Trimmed, as the events client does: a trailing newline would get every hit refused. */
-    private val key = options.key.trim()
+    private val key = key.trim()
     private val userAgent = "LogDuck-Kotlin/${LogDuckClient.SDK_VERSION}"
     private val json = Json
-    private val storage: UsageStorage = options.storage ?: MemoryStorage()
-    private val queueFile = options.queueDir?.let { File(it, "logduck-usage-queue.json") }
-    private val host = options.appId.take(HOST_LIMIT)
+    private val storage: UsageStorage = storage ?: MemoryStorage()
+    private val queueFile = queueDir?.let { File(it, "logduck-usage-queue.json") }
+    private val host = appId.take(HOST_LIMIT)
 
     @Volatile private var worker: Thread? = null
     private val executor =
@@ -217,7 +207,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private var sessionId = randomId()
     private var backgroundedAt: Instant? = null
     private var installId: String? = null
-    private var userId: String? = cleanUserId(options.userId)
+    private var userId: String? = cleanUserId(userId)
     private var lastScreen: String? = null
     private var opened = false
     private var persisted = false
@@ -231,12 +221,12 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private val bodyOverhead: Int by lazy { utf8Size(body(emptyList())) }
 
     init {
-        if (key.isEmpty()) warn("no key configured - every request will be refused")
-        if (options.appId.isEmpty()) warn("no appId configured - hits cannot be attributed")
-        if (options.appId.length > HOST_LIMIT) warn("appId is longer than $HOST_LIMIT characters - it is cut to fit")
+        if (this.key.isEmpty()) warn("no key configured - every request will be refused")
+        if (appId.isEmpty()) warn("no appId configured - hits cannot be attributed")
+        if (appId.length > HOST_LIMIT) warn("appId is longer than $HOST_LIMIT characters - it is cut to fit")
         submit {
-            dimensions = cleanDimensions(options.dimensions)
-            installId = storage.get(INSTALL_ID_KEY)
+            this.dimensions = cleanDimensions(dimensions)
+            installId = this.storage.get(INSTALL_ID_KEY)
             loadQueue()
             if (queue.isNotEmpty()) scheduleTimer()
         }
@@ -248,7 +238,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      */
     @JvmOverloads
     public fun screen(name: String, previous: String? = null) {
-        val at = options.clock.instant()
+        val at = clock.instant()
         val screen = name.trim().take(SCREEN_LIMIT)
         if (screen.isEmpty()) return
         submit(hit = true) {
@@ -266,7 +256,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      * by `app.install`. Call it from `Application.onCreate`.
      */
     public fun open() {
-        val at = options.clock.instant()
+        val at = clock.instant()
         submit(hit = true) {
             if (opened) return@submit
             opened = true
@@ -284,7 +274,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      * minutes or more in the background a new session starts.
      */
     public fun foreground() {
-        val at = options.clock.instant()
+        val at = clock.instant()
         submit(hit = true) {
             val since = backgroundedAt ?: return@submit
             if (Duration.between(since, at) >= SESSION_TIMEOUT) {
@@ -301,7 +291,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      * No timer runs until [foreground].
      */
     public fun background() {
-        val at = options.clock.instant()
+        val at = clock.instant()
         submit(hit = true) {
             backgroundedAt = at
             enqueue("app.background", at)
@@ -338,7 +328,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     /**
      * Links later hits to your own user id from a signed-in session, and marks
      * them logged in. Stores nothing on the device. When the user is known at
-     * launch, set [LogDuckUsageOptions.userId] instead.
+     * launch, pass `userId` to the constructor instead.
      */
     public fun identify(userId: String) {
         submit { this.userId = cleanUserId(userId) }
@@ -416,7 +406,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                 try {
                     task()
                 } catch (error: Exception) {
-                    options.logger.warn("usage: ${error.message}", error)
+                    logger.warn("usage: ${error.message}", error)
                 }
             }
         } catch (_: RejectedExecutionException) {
@@ -434,8 +424,8 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                 put("platform", PLATFORM)
                 put("host", host)
                 put("sessionid", sessionId)
-                options.appVersion?.let { put("appversion", it.take(VERSION_LIMIT)) }
-                options.osVersion?.let { put("osversion", it.take(VERSION_LIMIT)) }
+                appVersion?.let { put("appversion", it.take(VERSION_LIMIT)) }
+                osVersion?.let { put("osversion", it.take(VERSION_LIMIT)) }
                 put("sdkversion", LogDuckClient.SDK_VERSION)
                 put("samplerate", 1)
                 dimensions?.let { map ->
@@ -475,8 +465,8 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private fun scheduleTimer() {
         if (timer != null || closed.get()) return
         // Not before a rate limit has lapsed.
-        val hold = notBefore?.let { Duration.between(options.clock.instant(), it) }
-        val delay = maxOf(options.flushInterval, hold ?: Duration.ZERO)
+        val hold = notBefore?.let { Duration.between(clock.instant(), it) }
+        val delay = maxOf(flushInterval, hold ?: Duration.ZERO)
         timer = try {
             executor.schedule(
                 {
@@ -504,7 +494,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private fun sendBatches(background: Boolean) {
         var failed = held()
         while (!failed && queue.isNotEmpty()) {
-            failed = !sendFront(batchSize(), retry = options.retryEnabled && !background)
+            failed = !sendFront(batchSize(), retry = retryEnabled && !background)
             if (background) break
         }
         // Hits that are still here wait for the next flush; nothing reschedules
@@ -515,7 +505,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     /** Whether a rate limit still holds sends back. */
     private fun held(): Boolean {
         val until = notBefore ?: return false
-        if (options.clock.instant() < until) return true
+        if (clock.instant() < until) return true
         notBefore = null
         return false
     }
@@ -584,7 +574,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         for (attempt in 1..maxAttempts) {
             var retryAfterHeader: String? = null
             val decision = try {
-                val response = options.transport.perform(request)
+                val response = transport.perform(request)
                 retryAfterHeader = response.header("Retry-After")
                 RetryPolicy.decide(
                     status = response.status,
@@ -615,7 +605,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                             RetryPolicy.parseRetryAfterOrNull(retryAfterHeader)
                         }
                         // Capped, because an absurd header would overflow Instant.
-                        wait?.let { notBefore = options.clock.instant().plus(minOf(it, MAX_HOLD)) }
+                        wait?.let { notBefore = clock.instant().plus(minOf(it, MAX_HOLD)) }
                         return Outcome.Failed
                     }
                     if (!warnedRefused) {
@@ -687,7 +677,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private fun utf8Size(text: String): Int = text.toByteArray(Charsets.UTF_8).size
 
     private fun warn(message: String, error: Throwable? = null) {
-        options.logger.warn("usage: $message", error)
+        logger.warn("usage: $message", error)
     }
 
     private class MemoryStorage : UsageStorage {

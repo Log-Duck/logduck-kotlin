@@ -87,13 +87,11 @@ class LogDuckClientTest {
         maxRetryDelay: Duration = Duration.ZERO,
         source: String = "test-suite",
     ) = LogDuckClient(
-        options = LogDuckOptions(
-            apiKey = "ld_test_key",
-            source = source,
-            throwOnError = throwOnError,
-            retryEnabled = retryEnabled,
-            maxRetryDelay = maxRetryDelay,
-        ),
+        apiKey = "ld_test_key",
+        source = source,
+        throwOnError = throwOnError,
+        retryEnabled = retryEnabled,
+        maxRetryDelay = maxRetryDelay,
         transport = transport,
         logger = silent,
     )
@@ -285,7 +283,7 @@ class LogDuckClientTest {
     @Test
     fun `flags an api key without the ld prefix`() {
         val invalid = LogDuckClient(
-            options = LogDuckOptions(apiKey = "oops", source = "s"),
+            apiKey = "oops", source = "s",
             transport = FakeTransport(listOf(FakeTransport.ok())),
             logger = silent,
         )
@@ -679,13 +677,11 @@ class LogDuckClientTest {
 
     private fun hangingClient(transport: HangingTransport, timeout: Duration, throwOnError: Boolean = false) =
         LogDuckClient(
-            options = LogDuckOptions(
-                apiKey = "ld_test_key",
-                source = "test-suite",
-                throwOnError = throwOnError,
-                retryEnabled = false,
-                timeout = timeout,
-            ),
+            apiKey = "ld_test_key",
+            source = "test-suite",
+            throwOnError = throwOnError,
+            retryEnabled = false,
+            timeout = timeout,
             transport = transport,
             logger = silent,
         )
@@ -720,7 +716,7 @@ class LogDuckClientTest {
             }
         }
         val client = LogDuckClient(
-            options = LogDuckOptions(apiKey = "ld_test_key", source = "s", timeout = Duration.ofMillis(200)),
+            apiKey = "ld_test_key", source = "s", timeout = Duration.ofMillis(200),
             transport = transport,
             logger = silent,
         )
@@ -776,7 +772,7 @@ class LogDuckClientTest {
     @Test
     fun `the api key is trimmed before it is sent`() = runTest {
         val transport = FakeTransport(listOf(FakeTransport.ok()))
-        val client = LogDuckClient(LogDuckOptions(apiKey = "  ld_test_key\n", source = "s"), transport, silent)
+        val client = LogDuckClient(apiKey = "  ld_test_key\n", source = "s", transport = transport, logger = silent)
 
         assertTrue(client.validateConfiguration())
         assertNotNull(client.send(LogDuckEvent(type = "user.signup")))
@@ -789,7 +785,7 @@ class LogDuckClientTest {
             val warnings = mutableListOf<String>()
             val logger = LogDuckLogger { message, error -> warnings += message + (error?.message ?: "") }
             val transport = FakeTransport(listOf(FakeTransport.ok()))
-            val client = LogDuckClient(LogDuckOptions(apiKey = key, source = "s"), transport, logger)
+            val client = LogDuckClient(apiKey = key, source = "s", transport = transport, logger = logger)
 
             assertFalse(client.validateConfiguration(), "key ${key.length}")
             assertNull(client.send(LogDuckEvent(type = "user.signup")))
@@ -799,9 +795,9 @@ class LogDuckClientTest {
             }
 
             val loud = LogDuckClient(
-                LogDuckOptions(apiKey = key, source = "s", throwOnError = true),
-                transport,
-                silent,
+                apiKey = key, source = "s", throwOnError = true,
+                transport = transport,
+                logger = silent,
             )
             val error = assertFailsWith<LogDuckException> { loud.send(LogDuckEvent(type = "user.signup")) }
             assertEquals(400, error.status)
@@ -822,7 +818,7 @@ class LogDuckClientTest {
 
         for (url in valid) {
             val transport = FakeTransport(listOf(FakeTransport.ok()))
-            val client = LogDuckClient(LogDuckOptions(apiKey = "ld_k", source = "s", baseUrl = url), transport, silent)
+            val client = LogDuckClient(apiKey = "ld_k", source = "s", baseUrl = url, transport = transport, logger = silent)
             assertTrue(client.validateConfiguration(), url)
             assertNotNull(client.send(LogDuckEvent(type = "user.signup")), url)
             assertEquals("${url.trimEnd('/')}/v1/events", transport.requests.single().url)
@@ -830,9 +826,9 @@ class LogDuckClientTest {
         for (url in invalid) {
             val transport = FakeTransport(listOf(FakeTransport.ok()))
             val client = LogDuckClient(
-                LogDuckOptions(apiKey = "ld_k", source = "s", baseUrl = url, throwOnError = true),
-                transport,
-                silent,
+                apiKey = "ld_k", source = "s", baseUrl = url, throwOnError = true,
+                transport = transport,
+                logger = silent,
             )
             assertFalse(client.validateConfiguration(), url)
             val error = assertFailsWith<LogDuckException>(url) { client.send(LogDuckEvent(type = "user.signup")) }
@@ -846,9 +842,9 @@ class LogDuckClientTest {
         for (timeout in listOf(Duration.ZERO, Duration.ofSeconds(-1), Duration.ofDays(365_000))) {
             val transport = FakeTransport(listOf(FakeTransport.ok()))
             val client = LogDuckClient(
-                LogDuckOptions(apiKey = "ld_k", source = "s", timeout = timeout),
-                transport,
-                silent,
+                apiKey = "ld_k", source = "s", timeout = timeout,
+                transport = transport,
+                logger = silent,
             )
             assertNotNull(client.send(LogDuckEvent(type = "user.signup")), "$timeout")
         }
@@ -860,9 +856,9 @@ class LogDuckClientTest {
         // escape to six bytes each and take the body past 64 KiB.
         val transport = FakeTransport(listOf(FakeTransport.ok()))
         val client = LogDuckClient(
-            LogDuckOptions(apiKey = "ld_k", source = "\u0001".repeat(200), throwOnError = true),
-            transport,
-            silent,
+            apiKey = "ld_k", source = "\u0001".repeat(200), throwOnError = true,
+            transport = transport,
+            logger = silent,
         )
         val error = assertFailsWith<LogDuckException> {
             client.send(
@@ -893,13 +889,11 @@ class LogDuckClientTest {
     fun `a rate-limit retry gets only what is left of timeout plus maxRetryDelay`() = runBlocking {
         val calls = AtomicInteger()
         val client = LogDuckClient(
-            LogDuckOptions(
-                apiKey = "ld_k",
-                source = "s",
-                throwOnError = true,
-                timeout = Duration.ofSeconds(1),
-                maxRetryDelay = Duration.ofSeconds(2),
-            ),
+            apiKey = "ld_k",
+            source = "s",
+            throwOnError = true,
+            timeout = Duration.ofSeconds(1),
+            maxRetryDelay = Duration.ofSeconds(2),
             transport = {
                 if (calls.incrementAndGet() == 1) {
                     TransportResponse(429, "", mapOf("Retry-After" to "2"))
@@ -925,13 +919,11 @@ class LogDuckClientTest {
     fun `a retry that would outlast the budget is not attempted`() = runBlocking {
         val calls = AtomicInteger()
         val client = LogDuckClient(
-            LogDuckOptions(
-                apiKey = "ld_k",
-                source = "s",
-                throwOnError = true,
-                timeout = Duration.ofMillis(500),
-                maxRetryDelay = Duration.ofMillis(500),
-            ),
+            apiKey = "ld_k",
+            source = "s",
+            throwOnError = true,
+            timeout = Duration.ofMillis(500),
+            maxRetryDelay = Duration.ofMillis(500),
             transport = {
                 calls.incrementAndGet()
                 Thread.sleep(5_000)

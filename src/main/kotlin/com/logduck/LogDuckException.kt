@@ -3,7 +3,7 @@ package com.logduck
 import java.time.Duration
 
 /**
- * Thrown when a request fails and [LogDuckOptions.throwOnError] is enabled.
+ * Thrown when a request fails and the client's `throwOnError` is on.
  *
  * When it is not (the default), the same object is passed to the configured
  * logger so the detail is still available.
@@ -23,28 +23,14 @@ public class LogDuckException @JvmOverloads constructor(
      * resets, and `null` when the server did not say.
      */
     public val retryAfter: Duration? = null,
-    cause: Throwable? = null,
-) : RuntimeException(message, cause) {
-
     /**
      * The server's error code from the response body, e.g. `VALIDATION_ERROR`
      * or [EVENT_CAP_EXCEEDED]. `null` when no response arrived or the body
      * carried none.
      */
-    public var code: String? = null
-        private set
-
-    /** The primary constructor, plus the server's error [code]. */
-    public constructor(
-        message: String,
-        status: Int?,
-        body: String?,
-        retryAfter: Duration?,
-        cause: Throwable?,
-        code: String?,
-    ) : this(message, status, body, retryAfter, cause) {
-        this.code = code
-    }
+    public val code: String? = null,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause) {
 
     public companion object {
         /**

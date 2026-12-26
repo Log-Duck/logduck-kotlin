@@ -59,33 +59,56 @@ private class MapStorage : UsageStorage {
 
 private val quiet = LogDuckLogger { _, _ -> }
 
+// A flush interval of an hour: no timer fires during a test, so every send is
+// one the test asked for with flush() or background().
+private fun testUsage(
+    transport: LogDuckTransport,
+    key: String = "ld_client",
+    appId: String = "com.example.app",
+    userId: String? = null,
+    storage: UsageStorage? = null,
+    appVersion: String? = null,
+    osVersion: String? = null,
+    queueDir: File? = null,
+    logger: LogDuckLogger = quiet,
+    retryEnabled: Boolean = false,
+    clock: Clock = Clock.systemUTC(),
+) = LogDuckUsage(
+    key = key,
+    appId = appId,
+    userId = userId,
+    storage = storage,
+    appVersion = appVersion,
+    osVersion = osVersion,
+    queueDir = queueDir,
+    dimensions = null,
+    baseUrl = "https://api.logduck.com",
+    transport = transport,
+    logger = logger,
+    flushInterval = Duration.ofHours(1),
+    retryEnabled = retryEnabled,
+    clock = clock,
+)
+
 class LogDuckUsageTest {
     private val transport = UsageTransport()
     private val storage = MapStorage()
     private val now = Instant.parse("2026-10-26T09:00:00Z")
 
-    // A flush interval of an hour: no timer fires during a test, so every send
-    // is one the test asked for with flush() or background().
     private fun usage(
         queueDir: File? = null,
         clock: Clock = Clock.fixed(now, ZoneOffset.UTC),
         logger: LogDuckLogger = quiet,
         userId: String? = null,
-    ) = LogDuckUsage(
-        LogDuckUsageOptions(
-            key = "ld_client",
-            appId = "com.example.app",
-            storage = storage,
-            appVersion = "2.3.0",
-            osVersion = "15",
-            queueDir = queueDir,
-            flushInterval = Duration.ofHours(1),
-            retryEnabled = false,
-            transport = transport,
-            logger = logger,
-            clock = clock,
-            userId = userId,
-        ),
+    ) = testUsage(
+        userId = userId,
+        storage = storage,
+        appVersion = "2.3.0",
+        osVersion = "15",
+        queueDir = queueDir,
+        transport = transport,
+        logger = logger,
+        clock = clock,
     )
 
     private fun LogDuckUsage.flushNow() {
@@ -395,18 +418,13 @@ class LogDuckUsageTest {
         try {
             val queueFile = File(dir, "logduck-usage-queue.json")
             var onDiskDuringSend = false
-            val usage = LogDuckUsage(
-                LogDuckUsageOptions(
-                    key = "ld_client",
-                    appId = "com.example.app",
-                    queueDir = dir,
-                    flushInterval = Duration.ofHours(1),
-                    transport = LogDuckTransport { request ->
-                        onDiskDuringSend = queueFile.exists()
-                        transport.perform(request)
-                    },
-                    logger = quiet,
-                ),
+            val usage = testUsage(
+                queueDir = dir,
+                transport = LogDuckTransport { request ->
+                    onDiskDuringSend = queueFile.exists()
+                    transport.perform(request)
+                },
+                retryEnabled = true,
             )
             usage.screen("Home")
             usage.background()
@@ -540,14 +558,10 @@ class LogDuckUsageTest {
 
     @Test
     fun `the key is trimmed`() {
-        val usage = LogDuckUsage(
-            LogDuckUsageOptions(
-                key = " ld_client\n",
-                appId = "com.example.app",
-                flushInterval = Duration.ofHours(1),
-                transport = transport,
-                logger = quiet,
-            ),
+        val usage = testUsage(
+            key = " ld_client\n",
+            transport = transport,
+            retryEnabled = true,
         )
         usage.screen("Home")
         usage.flushNow()
@@ -562,14 +576,9 @@ class LogDuckUsageTest {
             Thread.sleep(300)
             transport.perform(request)
         }
-        val usage = LogDuckUsage(
-            LogDuckUsageOptions(
-                key = "ld_client",
-                appId = "com.example.app",
-                flushInterval = Duration.ofHours(1),
-                transport = slow,
-                logger = quiet,
-            ),
+        val usage = testUsage(
+            transport = slow,
+            retryEnabled = true,
         )
         usage.screen("Home")
         usage.close()
@@ -584,15 +593,8 @@ class LogDuckUsageTest {
             release.await(30, java.util.concurrent.TimeUnit.SECONDS)
             transport.perform(request)
         }
-        val usage = LogDuckUsage(
-            LogDuckUsageOptions(
-                key = "ld_client",
-                appId = "com.example.app",
-                flushInterval = Duration.ofHours(1),
-                retryEnabled = false,
-                transport = hanging,
-                logger = quiet,
-            ),
+        val usage = testUsage(
+            transport = hanging,
         )
         try {
             usage.screen("Home")
@@ -613,15 +615,10 @@ class LogDuckUsageTest {
             transport.perform(request)
         }
         try {
-            val usage = LogDuckUsage(
-                LogDuckUsageOptions(
-                    key = "ld_client",
-                    appId = "com.example.app",
-                    queueDir = dir,
-                    flushInterval = Duration.ofHours(1),
-                    transport = hanging,
-                    logger = quiet,
-                ),
+            val usage = testUsage(
+                queueDir = dir,
+                transport = hanging,
+                retryEnabled = true,
             )
             usage.screen("Home")
             usage.screen("Checkout")
@@ -644,16 +641,10 @@ class LogDuckUsageTest {
             val sink = UsageTransport()
             val dropped = java.util.concurrent.atomic.AtomicInteger()
             val logger = LogDuckLogger { message, _ -> if ("a hit was dropped" in message) dropped.incrementAndGet() }
-            val usage = LogDuckUsage(
-                LogDuckUsageOptions(
-                    key = "ld_client",
-                    appId = "com.example.app",
-                    queueDir = if (withDisk) dir else null,
-                    flushInterval = Duration.ofHours(1),
-                    retryEnabled = false,
-                    transport = sink,
-                    logger = logger,
-                ),
+            val usage = testUsage(
+                queueDir = if (withDisk) dir else null,
+                transport = sink,
+                logger = logger,
             )
             val recorded = 200
             val go = java.util.concurrent.CountDownLatch(1)
@@ -711,15 +702,9 @@ class LogDuckUsageTest {
 
     @Test
     fun `an appId over 253 characters is cut to the server's limit`() {
-        val usage = LogDuckUsage(
-            LogDuckUsageOptions(
-                key = "ld_client",
-                appId = "a".repeat(300),
-                flushInterval = Duration.ofHours(1),
-                retryEnabled = false,
-                transport = transport,
-                logger = quiet,
-            ),
+        val usage = testUsage(
+            appId = "a".repeat(300),
+            transport = transport,
         )
         usage.screen("Home")
         usage.flushNow()

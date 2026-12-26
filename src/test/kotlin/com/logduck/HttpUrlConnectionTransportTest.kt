@@ -84,14 +84,12 @@ class HttpUrlConnectionTransportTest {
     }
 
     private fun client(throwOnError: Boolean = false) = LogDuckClient(
-        options = LogDuckOptions(
-            apiKey = "ld_live_key",
-            source = "transport-test",
-            throwOnError = throwOnError,
-            retryEnabled = false,
-            baseUrl = baseUrl,
-            timeout = Duration.ofSeconds(5),
-        ),
+        apiKey = "ld_live_key",
+        source = "transport-test",
+        throwOnError = throwOnError,
+        retryEnabled = false,
+        baseUrl = baseUrl,
+        timeout = Duration.ofSeconds(5),
         logger = LogDuckLogger { _, _ -> },
     )
 
@@ -150,13 +148,11 @@ class HttpUrlConnectionTransportTest {
     fun `a connection failure is reported, not thrown raw`() = runTest {
         // Point at a port nothing is listening on.
         val unreachable = LogDuckClient(
-            options = LogDuckOptions(
-                apiKey = "ld_k",
-                source = "s",
-                retryEnabled = false,
-                baseUrl = "http://127.0.0.1:1",
-                timeout = Duration.ofSeconds(2),
-            ),
+            apiKey = "ld_k",
+            source = "s",
+            retryEnabled = false,
+            baseUrl = "http://127.0.0.1:1",
+            timeout = Duration.ofSeconds(2),
             logger = LogDuckLogger { _, _ -> },
         )
 

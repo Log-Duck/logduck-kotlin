@@ -67,7 +67,6 @@ internal object RetryPolicy {
                     status,
                     body,
                     parseRetryAfterOrNull(retryAfterHeader),
-                    null,
                     error.code,
                 ),
                 "event dropped: ${message.replaceFirstChar { it.lowercase() }}",
@@ -92,7 +91,6 @@ internal object RetryPolicy {
                     status,
                     body,
                     retryAfter,
-                    null,
                     error.code,
                 ),
                 "event dropped: rate limit exceeded, retry after ${seconds}s",
@@ -104,7 +102,7 @@ internal object RetryPolicy {
         if (status < 500) {
             val message = error.message ?: clientErrorMessage(status)
             return RetryDecision.Fail(
-                LogDuckException(message, status, body, null, null, error.code),
+                LogDuckException(message, status, body, code = error.code),
                 "event failed: $message",
             )
         }
@@ -122,9 +120,7 @@ internal object RetryPolicy {
                 error.message?.let { "$it ($failure)" } ?: failure,
                 status,
                 body,
-                null,
-                null,
-                error.code,
+                code = error.code,
             ),
             "event failed after ${attempts(maxAttempts)}",
         )

@@ -16,7 +16,7 @@ class UserFieldsTest {
     private val bodies = mutableListOf<Map<String, String>>()
 
     private fun client(userId: String? = null) = LogDuckClient(
-        options = LogDuckOptions(apiKey = "ld_test_key", source = "test-suite", throwOnError = true, userId = userId),
+        apiKey = "ld_test_key", source = "test-suite", throwOnError = true, userId = userId,
         transport = { request ->
             bodies += Json.parseToJsonElement(request.body).jsonObject.mapValues { it.value.jsonPrimitive.content }
             TransportResponse(200, """{"success":true,"eventId":"e1"}""", emptyMap())

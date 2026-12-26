@@ -1,6 +1,5 @@
 package com.logduck
 
-import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -29,7 +28,7 @@ import java.util.concurrent.CompletableFuture
  * Sends events to LogDuck.
  *
  * ```kotlin
- * val logduck = LogDuckClient(LogDuckOptions(apiKey = "ld_...", source = "checkout-api"))
+ * val logduck = LogDuckClient(apiKey = "ld_...", source = "checkout-api")
  * logduck.send(LogDuckEvent(type = "order.placed", subject = "order_9127"))
  * ```
  *
@@ -38,12 +37,47 @@ import java.util.concurrent.CompletableFuture
  *
  * Runs on Java 11+ and on Android with minSdk 26: the public API uses
  * `java.time`.
+ *
+ * @param apiKey Your LogDuck API key; it starts with `ld_`. Surrounding
+ *   whitespace is trimmed. An empty key, or one with a control character, makes
+ *   every send fail without a request.
+ * @param source The app or service sending events (max 200), attached to every
+ *   event.
+ * @param userId The user id for events that set none of their own (max 128),
+ *   for an app with one signed-in user. Change it with [LogDuckClient.userId].
+ *   Leave it unset on a server that handles several users, and set
+ *   [LogDuckEvent.userId] on each event instead.
+ * @param throwOnError When false, errors are logged and [send] returns `null`;
+ *   when true they are thrown as [LogDuckException]. Off by default because a
+ *   logging SDK that throws can take down the code it was only meant to observe.
+ * @param retryEnabled Retry once on a 5xx, a network error or a rate limit.
+ * @param maxRetryDelay The longest to wait before retrying a rate-limited (429)
+ *   request. The server may ask for up to 60 seconds; past this cap the client
+ *   gives up at once, and the failure carries [LogDuckException.retryAfter] so
+ *   the event can be queued.
+ * @param timeout The most one attempt may take in total. A send, retry and
+ *   waits included, never blocks longer than this plus [maxRetryDelay]. Zero or
+ *   negative means no limit. The default transport blocks a thread and cannot
+ *   be interrupted: when an attempt times out the caller moves on, but that
+ *   thread stays busy until the connection's own timeouts, each set to this
+ *   value, end it.
+ * @param baseUrl Override only for a self-hosted deployment or in tests. An
+ *   absolute https URL; plain http only for localhost, 127.0.0.1 and ::1.
+ *   Anything else makes every send fail without a request.
+ * @param transport Swap the HTTP layer, mainly for tests.
+ * @param logger Where warnings go.
  */
 public class LogDuckClient @JvmOverloads constructor(
-    private val options: LogDuckOptions,
-    private val transport: LogDuckTransport = HttpUrlConnectionTransport(options.timeout),
+    apiKey: String,
+    private val source: String,
+    userId: String? = null,
+    private val throwOnError: Boolean = false,
+    private val retryEnabled: Boolean = true,
+    private val maxRetryDelay: Duration = Duration.ofSeconds(10),
+    timeout: Duration = Duration.ofSeconds(30),
+    baseUrl: String = "https://api.logduck.com",
+    private val transport: LogDuckTransport = HttpUrlConnectionTransport(timeout),
     private val logger: LogDuckLogger = StderrLogger,
-    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     /**
      * The user id for later events that set none of their own: set it at
@@ -51,7 +85,7 @@ public class LogDuckClient @JvmOverloads constructor(
      * users, where it would put one person's id on another's events.
      */
     @Volatile
-    public var userId: String? = options.userId
+    public var userId: String? = userId
 
     private val userAgent = "LogDuck-Kotlin/$SDK_VERSION"
 
@@ -59,7 +93,7 @@ public class LogDuckClient @JvmOverloads constructor(
     // for one (timeout, cancellation) without being held by a blocking socket,
     // and sendAsync's futures live here. A SupervisorJob, so one failure does
     // not cancel the rest.
-    private val scope = CoroutineScope(SupervisorJob() + dispatcher)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val json = Json {
         // A field the server adds later must not break an older client.
@@ -69,30 +103,30 @@ public class LogDuckClient @JvmOverloads constructor(
     // Trimmed once: a key pasted with a trailing newline would otherwise be
     // refused by the server on every send, or rejected by the HTTP layer as a
     // header injection.
-    private val apiKey = options.apiKey.trim()
+    private val apiKey = apiKey.trim()
 
     /** Why the key cannot be used, or `null`. Never contains the key itself. */
     private val apiKeyProblem: String? = when {
-        apiKey.isEmpty() -> "API key is not configured"
-        apiKey.any { it < ' ' || it == '\u007F' } -> "API key is invalid"
+        this.apiKey.isEmpty() -> "API key is not configured"
+        this.apiKey.any { it < ' ' || it == '\u007F' } -> "API key is invalid"
         else -> null
     }
 
-    /** `null` when [LogDuckOptions.baseUrl] is unusable. */
-    private val eventsUrl: String? = eventsUrl(options.baseUrl)
+    /** `null` when `baseUrl` is unusable. */
+    private val eventsUrl: String? = eventsUrl(baseUrl)
 
     /** Per attempt, in milliseconds; `null` for no limit. */
-    private val attemptTimeout: Long? = asLimit(options.timeout)
+    private val attemptTimeout: Long? = asLimit(timeout)
 
     /**
      * The most a whole send may take, retry and waits included: [attemptTimeout]
-     * plus [LogDuckOptions.maxRetryDelay]. `null` when attempts are unbounded.
+     * plus [maxRetryDelay]. `null` when attempts are unbounded.
      */
-    private val budget: Long? = attemptTimeout?.let { it + millisOf(options.maxRetryDelay) }
+    private val budget: Long? = attemptTimeout?.let { it + millisOf(maxRetryDelay) }
 
     init {
         apiKeyProblem?.let { logger.warn("$it - all requests will fail", null) }
-        if (options.source.isEmpty()) {
+        if (source.isEmpty()) {
             logger.warn("source is not configured - all requests will fail", null)
         }
         if (eventsUrl == null) {
@@ -117,10 +151,10 @@ public class LogDuckClient @JvmOverloads constructor(
             valid = false
         }
 
-        if (options.source.isEmpty()) {
+        if (source.isEmpty()) {
             logger.warn("validation failed: source is not configured", null)
             valid = false
-        } else if (options.source.length > SOURCE_LIMIT) {
+        } else if (source.length > SOURCE_LIMIT) {
             logger.warn("validation failed: source exceeds $SOURCE_LIMIT characters", null)
             valid = false
         }
@@ -145,7 +179,7 @@ public class LogDuckClient @JvmOverloads constructor(
      * Sends one event.
      *
      * Returns the created event, or `null` when the send failed and
-     * [LogDuckOptions.throwOnError] is off (the default) — in that mode
+     * `throwOnError` is off (the default) — in that mode
      * nothing about the event or the network makes it throw. Cancelling the
      * calling coroutine cancels the send and propagates as cancellation.
      */
@@ -176,11 +210,8 @@ public class LogDuckClient @JvmOverloads constructor(
             return fail(
                 LogDuckException(
                     "request body exceeds $BODY_BYTES_LIMIT bytes",
-                    413,
-                    null,
-                    null,
-                    null,
-                    LogDuckException.PAYLOAD_TOO_LARGE,
+                    status = 413,
+                    code = LogDuckException.PAYLOAD_TOO_LARGE,
                 ),
                 "validation failed: request body exceeds $BODY_BYTES_LIMIT bytes",
             )
@@ -201,7 +232,7 @@ public class LogDuckClient @JvmOverloads constructor(
             body = body,
         )
 
-        val maxAttempts = if (options.retryEnabled) 2 else 1
+        val maxAttempts = if (retryEnabled) 2 else 1
         val started = System.nanoTime()
         fun elapsed(): Long = (System.nanoTime() - started) / 1_000_000
 
@@ -238,7 +269,7 @@ public class LogDuckClient @JvmOverloads constructor(
                 body = response.body,
                 attempt = attempt,
                 maxAttempts = lastAttempt,
-                maxRetryDelay = options.maxRetryDelay,
+                maxRetryDelay = maxRetryDelay,
             )
 
             var decision = decide(maxAttempts)
@@ -261,16 +292,15 @@ public class LogDuckClient @JvmOverloads constructor(
     /**
      * Blocking [send], for Java callers and anywhere without a coroutine scope.
      *
-     * Blocks the calling thread for at most [LogDuckOptions.timeout] plus
-     * [LogDuckOptions.maxRetryDelay] (40 s by default), so keep it off a UI
-     * thread; [sendAsync] does not block.
+     * Blocks the calling thread for at most `timeout` plus `maxRetryDelay`
+     * (40 s by default), so keep it off a UI thread; [sendAsync] does not block.
      */
     public fun sendBlocking(event: LogDuckEvent): LogDuckResponse? = runBlocking { send(event) }
 
     /**
      * [send] for Java callers who must not block: the future completes with
      * the result (`null` on failure, as [send]), or exceptionally with a
-     * [LogDuckException] when [LogDuckOptions.throwOnError] is on. Cancelling
+     * [LogDuckException] when `throwOnError` is on. Cancelling
      * the future cancels the send.
      */
     public fun sendAsync(event: LogDuckEvent): CompletableFuture<LogDuckResponse?> =
@@ -280,15 +310,15 @@ public class LogDuckClient @JvmOverloads constructor(
      * One attempt, bounded by [limit] milliseconds in total (`null`: no limit).
      *
      * The transport is blocking and cannot be interrupted, so it runs on
-     * [dispatcher] outside the caller's job, and the caller waits on it only
+     * [Dispatchers.IO] outside the caller's job, and the caller waits on it only
      * as long as the timeout — or until it is cancelled. An attempt left
      * behind finishes on its own, bounded by the transport's own timeouts.
      *
-     * The timeout is measured on [dispatcher], so it is wall-clock time even
+     * The timeout is measured there, so it is wall-clock time even
      * when the caller runs under a virtual-time test scheduler.
      */
     private suspend fun perform(request: TransportRequest, limit: Long?): TransportResponse =
-        withContext(dispatcher) {
+        withContext(Dispatchers.IO) {
             val attempt = scope.async { transport.perform(request) }
             if (limit == null) return@withContext attempt.await()
             // A non-positive limit means the budget is spent: report it as the
@@ -309,8 +339,8 @@ public class LogDuckClient @JvmOverloads constructor(
         event.type.length > TYPE_LIMIT -> "type exceeds $TYPE_LIMIT characters"
         !TYPE_PATTERN.matches(event.type) ->
             "type may contain only letters, digits, underscores and dots, and must start with a letter"
-        options.source.isEmpty() -> "source is not configured"
-        options.source.length > SOURCE_LIMIT -> "source exceeds $SOURCE_LIMIT characters"
+        source.isEmpty() -> "source is not configured"
+        source.length > SOURCE_LIMIT -> "source exceeds $SOURCE_LIMIT characters"
         (event.subject?.length ?: 0) > SUBJECT_LIMIT ->
             "subject exceeds $SUBJECT_LIMIT characters"
         (event.sessionId?.length ?: 0) > SESSION_ID_LIMIT ->
@@ -371,7 +401,7 @@ public class LogDuckClient @JvmOverloads constructor(
      */
     private fun payload(event: LogDuckEvent, defaultUserId: String?, data: JsonElement?): JsonObject = buildMap {
         put("type", JsonPrimitive(event.type))
-        put("source", JsonPrimitive(options.source))
+        put("source", JsonPrimitive(source))
         event.subject?.let { put("subject", JsonPrimitive(it)) }
         // Lowercase on the wire: a CloudEvents extension attribute name must be
         // lowercase alphanumeric, and the server discards what it does not
@@ -402,9 +432,9 @@ public class LogDuckClient @JvmOverloads constructor(
         )
     }
 
-    /** Throw or warn-and-return-null, depending on [LogDuckOptions.throwOnError]. */
+    /** Throw or warn-and-return-null, depending on [throwOnError]. */
     private fun fail(error: LogDuckException, warning: String): LogDuckResponse? {
-        if (options.throwOnError) throw error
+        if (throwOnError) throw error
         logger.warn(warning, error)
         return null
     }
