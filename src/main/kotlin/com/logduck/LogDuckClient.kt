@@ -21,6 +21,7 @@ import java.net.URI
 import java.net.URISyntaxException
 import java.time.Duration
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 
@@ -44,6 +45,14 @@ public class LogDuckClient @JvmOverloads constructor(
     private val logger: LogDuckLogger = StderrLogger,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
+    /**
+     * The user id for later events that set none of their own: set it at
+     * sign-in, and to `null` at sign-out. Not for a server that handles several
+     * users, where it would put one person's id on another's events.
+     */
+    @Volatile
+    public var userId: String? = options.userId
+
     private val userAgent = "LogDuck-Kotlin/$SDK_VERSION"
 
     // Not tied to any caller: attempts run here so a caller can stop waiting
@@ -116,6 +125,11 @@ public class LogDuckClient @JvmOverloads constructor(
             valid = false
         }
 
+        if ((userId?.length ?: 0) > USER_ID_LIMIT) {
+            logger.warn("validation failed: default userId exceeds $USER_ID_LIMIT characters", null)
+            valid = false
+        }
+
         if (eventsUrl == null) {
             logger.warn(
                 "validation failed: baseUrl is not an absolute https URL (http only for localhost)",
@@ -136,14 +150,16 @@ public class LogDuckClient @JvmOverloads constructor(
      * calling coroutine cancels the send and propagates as cancellation.
      */
     public suspend fun send(event: LogDuckEvent): LogDuckResponse? {
-        validate(event)?.let { problem ->
+        // Read once: another thread may change the default during the send.
+        val defaultUserId = userId
+        validate(event, defaultUserId)?.let { problem ->
             return fail(LogDuckException(problem, status = 400), "validation failed: $problem")
         }
 
         // Building the body runs caller-supplied data through the encoder, so
         // whatever it throws belongs on the failure path, not in the caller.
         val body = try {
-            encode(event)
+            encode(event, defaultUserId)
         } catch (error: Exception) {
             return fail(
                 LogDuckException("Could not encode the event: ${error.message}", status = 400, cause = error),
@@ -286,11 +302,13 @@ public class LogDuckClient @JvmOverloads constructor(
 
     // -- request construction ------------------------------------------------
 
-    private fun validate(event: LogDuckEvent): String? = when {
+    private fun validate(event: LogDuckEvent, defaultUserId: String?): String? = when {
         apiKeyProblem != null -> apiKeyProblem
         eventsUrl == null -> "baseUrl is not an absolute https URL (http only for localhost)"
         event.type.isBlank() -> "type is required"
         event.type.length > TYPE_LIMIT -> "type exceeds $TYPE_LIMIT characters"
+        !TYPE_PATTERN.matches(event.type) ->
+            "type may contain only letters, digits, underscores and dots, and must start with a letter"
         options.source.isEmpty() -> "source is not configured"
         options.source.length > SOURCE_LIMIT -> "source exceeds $SOURCE_LIMIT characters"
         (event.subject?.length ?: 0) > SUBJECT_LIMIT ->
@@ -300,25 +318,58 @@ public class LogDuckClient @JvmOverloads constructor(
         (event.message?.length ?: 0) > MESSAGE_LIMIT ->
             "message exceeds $MESSAGE_LIMIT characters"
         (event.emoji?.length ?: 0) > EMOJI_LIMIT -> "emoji exceeds $EMOJI_LIMIT characters"
+        (event.userId?.length ?: 0) > USER_ID_LIMIT ->
+            "userId exceeds $USER_ID_LIMIT characters"
+        event.userId == null && (defaultUserId?.length ?: 0) > USER_ID_LIMIT ->
+            "default userId exceeds $USER_ID_LIMIT characters"
+        else -> locationProblem(event)
+    }
+
+    /** What is wrong with where the event says its user is, or `null`. The server's rules. */
+    private fun locationProblem(event: LogDuckEvent): String? = when {
+        // The format is left to the server: the JDK's parser also resolves host names.
+        event.userIp != null && event.userIp.isBlank() -> "userIp must not be blank; leave it out instead"
+        event.userCountry != null && !COUNTRY_PATTERN.matches(event.userCountry) ->
+            "userCountry must be a two-letter ISO 3166-1 code, e.g. \"NO\""
+        else -> placeProblem("userRegion", event.userRegion, event.userCountry)
+            ?: placeProblem("userCity", event.userCity, event.userCountry)
+            ?: when {
+                (event.userLatitude == null) != (event.userLongitude == null) ->
+                    "userLatitude and userLongitude must be set together"
+                !isWithin(event.userLatitude, 90.0) -> "userLatitude must be between -90 and 90"
+                !isWithin(event.userLongitude, 180.0) -> "userLongitude must be between -180 and 180"
+                else -> null
+            }
+    }
+
+    private fun placeProblem(field: String, name: String?, country: String?): String? = when {
+        name == null -> null
+        name.all { it.isWhitespace() || it in ZERO_WIDTH } -> "$field must not be blank; leave it out instead"
+        name.trim().length > PLACE_NAME_LIMIT -> "$field exceeds $PLACE_NAME_LIMIT characters"
+        country == null -> "userCountry is required with $field"
         else -> null
     }
 
-    /**
-     * Absent fields are omitted rather than sent as null, so the payload stays
-     * honest about what the caller actually set.
-     */
+    /** False for NaN too. */
+    private fun isWithin(degrees: Double?, limit: Double): Boolean =
+        degrees == null || (degrees >= -limit && degrees <= limit)
+
     /** The request body, or `null` when [LogDuckEvent.data] is over the server's limit. */
-    private fun encode(event: LogDuckEvent): String? {
+    private fun encode(event: LogDuckEvent, defaultUserId: String?): String? {
         val data = event.data?.toJsonElement()
         if (data != null) {
             // The server measures compact JSON in UTF-8, which is what this is.
             val bytes = json.encodeToString(JsonElement.serializer(), data).toByteArray(Charsets.UTF_8).size
             if (bytes > DATA_BYTES_LIMIT) return null
         }
-        return json.encodeToString(JsonObject.serializer(), payload(event, data))
+        return json.encodeToString(JsonObject.serializer(), payload(event, defaultUserId, data))
     }
 
-    private fun payload(event: LogDuckEvent, data: JsonElement?): JsonObject = buildMap {
+    /**
+     * Absent fields are omitted rather than sent as null, so the payload stays
+     * honest about what the caller actually set.
+     */
+    private fun payload(event: LogDuckEvent, defaultUserId: String?, data: JsonElement?): JsonObject = buildMap {
         put("type", JsonPrimitive(event.type))
         put("source", JsonPrimitive(options.source))
         event.subject?.let { put("subject", JsonPrimitive(it)) }
@@ -330,6 +381,14 @@ public class LogDuckClient @JvmOverloads constructor(
         event.time?.let { put("time", JsonPrimitive(ISO_INSTANT.format(it))) }
         data?.let { put("data", it) }
         event.emoji?.let { put("emoji", JsonPrimitive(it)) }
+        // Null falls back to the default; empty is how an event says it has no user.
+        (event.userId ?: defaultUserId)?.takeIf { it.isNotEmpty() }?.let { put("userid", JsonPrimitive(it)) }
+        event.userIp?.let { put("userip", JsonPrimitive(it)) }
+        event.userCountry?.let { put("usercountry", JsonPrimitive(it)) }
+        event.userRegion?.let { put("userregion", JsonPrimitive(it)) }
+        event.userCity?.let { put("usercity", JsonPrimitive(it)) }
+        event.userLatitude?.let { put("userlat", JsonPrimitive(coordinate(it))) }
+        event.userLongitude?.let { put("userlon", JsonPrimitive(coordinate(it))) }
     }.let(::JsonObject)
 
     // -- outcomes ------------------------------------------------------------
@@ -364,6 +423,22 @@ public class LogDuckClient @JvmOverloads constructor(
         const val SESSION_ID_LIMIT = 256
         const val MESSAGE_LIMIT = 500
         const val EMOJI_LIMIT = 10
+        const val USER_ID_LIMIT = 128
+        const val PLACE_NAME_LIMIT = 100
+
+        /** The server's rule for a type, which it lowercases first. */
+        private val TYPE_PATTERN = Regex("[A-Za-z][A-Za-z0-9_.]*")
+        private val COUNTRY_PATTERN = Regex("[A-Za-z]{2}")
+
+        /** Not white space, but a name made only of these looks empty too. */
+        private const val ZERO_WIDTH = "\u200B\u200C\u200D\u2060\uFEFF"
+
+        /**
+         * Two decimals, about 1 km: what the server keeps. Rounding here means
+         * an exact position never leaves the process. A string because
+         * CloudEvents has no decimal type.
+         */
+        private fun coordinate(degrees: Double): String = String.format(Locale.ROOT, "%.2f", degrees)
 
         /** The server's cap on `data`, as compact UTF-8 JSON (56 KiB). */
         const val DATA_BYTES_LIMIT = 57_344

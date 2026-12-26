@@ -12,7 +12,7 @@ import java.time.Instant
  * An event to send to LogDuck.
  *
  * `@JvmOverloads` so a Java caller can write `new LogDuckEvent("order.placed")`
- * rather than passing all seven arguments — Kotlin default arguments generate no
+ * rather than passing every argument — Kotlin default arguments generate no
  * overloads for Java on their own. To set a later field such as [data] from
  * Java without passing nulls for the ones before it, use [builder]:
  *
@@ -29,13 +29,16 @@ public data class LogDuckEvent @JvmOverloads constructor(
     /**
      * What happened, e.g. `user.signup` (required, max 100 characters).
      *
-     * The server lowercases this and requires it to match `^[a-z][a-z0-9_.]*$`
-     * — letters, digits, underscores and dots, starting with a letter. A hyphen
-     * is rejected with a 400.
+     * Letters, digits, underscores and dots, starting with a letter. Anything
+     * else, such as a hyphen, is refused before it is sent. The server
+     * lowercases it.
      */
     public val type: String,
 
-    /** The resource the event is about, e.g. a user or order id (max 500). */
+    /**
+     * What the event happened to, e.g. an order id (max 500). The person who
+     * acted goes in [userId].
+     */
     public val subject: String? = null,
 
     /**
@@ -71,6 +74,40 @@ public data class LogDuckEvent @JvmOverloads constructor(
 
     /** Shown alongside the event in the dashboard (max 10 characters). */
     public val emoji: String? = null,
+
+    /**
+     * The end user who acted, as your own id for them (max 128). Use an opaque
+     * id rather than an email address. Overrides [LogDuckClient.userId]; an
+     * empty string sends no user id at all.
+     */
+    public val userId: String? = null,
+
+    /**
+     * The end user's IPv4 or IPv6 address, for a server that sends events on
+     * their behalf: without it, or one of the fields below, the event is placed
+     * where the server is. LogDuck looks the location up and does not store the
+     * address. Leave it out in an app on the user's own device, where LogDuck
+     * already sees it. Ignored when a field below is set.
+     */
+    public val userIp: String? = null,
+
+    /** ISO 3166-1 alpha-2 code, e.g. `NO`. Required with [userRegion] or [userCity]. */
+    public val userCountry: String? = null,
+
+    /** State, province or region, by name (max 100). */
+    public val userRegion: String? = null,
+
+    /** City, by name (max 100). */
+    public val userCity: String? = null,
+
+    /**
+     * Decimal degrees, -90 to 90, together with [userLongitude]. Sent rounded
+     * to 2 decimals, about 1 km.
+     */
+    public val userLatitude: Double? = null,
+
+    /** Decimal degrees, -180 to 180, together with [userLatitude]. Sent rounded to 2 decimals. */
+    public val userLongitude: Double? = null,
 ) {
     /** Builds a [LogDuckEvent] one field at a time; meant for Java callers. */
     public class Builder(private val type: String) {
@@ -80,6 +117,13 @@ public data class LogDuckEvent @JvmOverloads constructor(
         private var time: Instant? = null
         private var data: Map<String, Any?>? = null
         private var emoji: String? = null
+        private var userId: String? = null
+        private var userIp: String? = null
+        private var userCountry: String? = null
+        private var userRegion: String? = null
+        private var userCity: String? = null
+        private var userLatitude: Double? = null
+        private var userLongitude: Double? = null
 
         public fun subject(subject: String?): Builder = apply { this.subject = subject }
         public fun sessionId(sessionId: String?): Builder = apply { this.sessionId = sessionId }
@@ -87,9 +131,19 @@ public data class LogDuckEvent @JvmOverloads constructor(
         public fun time(time: Instant?): Builder = apply { this.time = time }
         public fun data(data: Map<String, Any?>?): Builder = apply { this.data = data }
         public fun emoji(emoji: String?): Builder = apply { this.emoji = emoji }
+        public fun userId(userId: String?): Builder = apply { this.userId = userId }
+        public fun userIp(userIp: String?): Builder = apply { this.userIp = userIp }
+        public fun userCountry(userCountry: String?): Builder = apply { this.userCountry = userCountry }
+        public fun userRegion(userRegion: String?): Builder = apply { this.userRegion = userRegion }
+        public fun userCity(userCity: String?): Builder = apply { this.userCity = userCity }
+        public fun userLatitude(userLatitude: Double?): Builder = apply { this.userLatitude = userLatitude }
+        public fun userLongitude(userLongitude: Double?): Builder = apply { this.userLongitude = userLongitude }
 
         public fun build(): LogDuckEvent =
-            LogDuckEvent(type, subject, sessionId, message, time, data, emoji)
+            LogDuckEvent(
+                type, subject, sessionId, message, time, data, emoji,
+                userId, userIp, userCountry, userRegion, userCity, userLatitude, userLongitude,
+            )
     }
 
     public companion object {

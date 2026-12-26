@@ -10,6 +10,8 @@ The first beta. Until 1.2.0, a new beta may contain breaking changes; this file 
 
 ### Added
 
+- `userId` on an event: the end user who acted, with the client's `userId` as the default for events that set none.
+- Where the end user is: `userIp`, `userCountry`, `userRegion`, `userCity`, `userLatitude` and `userLongitude`.
 - `LogDuckClient.sendAsync(event)`, returning a `CompletableFuture`, for Java
   callers who must not block.
 - `LogDuckEvent.builder(type)`, so Java can set `data` without passing nulls.
@@ -22,6 +24,7 @@ The first beta. Until 1.2.0, a new beta may contain breaking changes; this file 
 
 ### Changed
 
+- An event type the server would refuse, such as `order-placed`, is refused before it is sent.
 - `timeout` is the total for one attempt, not a connect timeout plus a
   per-read timeout, and a whole send, retry and waits included, never takes
   longer than `timeout + maxRetryDelay` (40 s by default). It could take

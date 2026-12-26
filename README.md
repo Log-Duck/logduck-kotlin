@@ -81,6 +81,7 @@ val logduck = LogDuckClient(
         maxRetryDelay = Duration.ofSeconds(10),     // optional, default 10s   — never block your caller longer than this
         timeout = Duration.ofSeconds(30),           // optional, default 30s   — total per attempt; 0 means no limit
         baseUrl = "https://api.logduck.com",        // optional — https only (http for localhost); for self-hosting
+        userId = null,                              // optional — user id for events without one, see The end user
     ),
     // transport = MyOkHttpTransport(),         // optional — swap the HTTP layer; the default is
                                                 //   HttpUrlConnectionTransport(options.timeout)
@@ -90,13 +91,14 @@ val logduck = LogDuckClient(
 logduck.send(
     LogDuckEvent(
         type = "order.placed",                      // required — max 100 chars, naming rule below
-        subject = "order_9127",                     // optional — what the event is about, max 500 chars
+        subject = "order_9127",                     // optional — what it happened to, max 500 chars
         sessionId = "sess_8f21c",                   // optional — groups related events, max 256 chars
         message = "Order placed on the Pro plan",   // optional — the push notification body, max 500 chars
         time = Instant.now(),                       // optional — defaults to when the server received it
         data = mapOf("total" to 4999, "currency" to "NOK"), // optional — strings, numbers, booleans, nulls,
                                                     //   lists, arrays, nested maps; max 56 KiB as JSON
         emoji = "🛒",                                // optional — shown next to the event, max 10 chars
+        userId = "user_42",                         // optional — who did it, max 128 chars; more under The end user
     )
 )
 ```
@@ -117,10 +119,35 @@ extension attribute name must be lowercase alphanumeric — so `sessionId` goes
 out as `sessionid`. The SDK maps it for you; you only need this when comparing
 against the raw HTTP API.
 
-**Naming `type`:** the server lowercases it and requires `^[a-z][a-z0-9_.]*$` —
-letters, digits, `_` and `.`, starting with a letter. So `order.placed` and
-`user.signup_completed` are fine; `order-placed` is rejected with a 400. Dots
-are the conventional separator.
+**Naming `type`:** letters, digits, `_` and `.`, starting with a letter. So
+`order.placed` and `user.signup_completed` are fine; `order-placed` is refused
+before it is sent. The server lowercases the type. Dots are the conventional
+separator.
+
+## The end user
+
+An event can say who acted and where they are:
+
+```kotlin
+logduck.send(
+    LogDuckEvent(
+        type = "order.placed",
+        subject = "order_9127",     // what it happened to
+        userId = "user_42",         // who did it
+        userIp = "203.0.113.7",     // where they are; only from a server
+    )
+)
+```
+
+**`userId`** is your own id for the person. Use an opaque id, not an email address. In an app with one signed-in user, set the default instead: `logduck.userId = "user_42"` at sign-in and `logduck.userId = null` at sign-out. It is also an option, `LogDuckOptions(userId = …)`. It applies to every event that sets none of its own; an empty `userId` on an event sends no user id. Leave the default unset on a server that handles several users. It is separate from `identify` on the usage client.
+
+**Where the user is.** An event from your server is otherwise placed where the server is. Send one of these:
+
+- `userIp`: the user's address, for example from `X-Forwarded-For`. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in an app on the user's own device, where LogDuck already sees the address.
+- `userCountry` (two-letter code), with `userRegion` and `userCity` by name. Add the region when the city's name is not unique in its country.
+- `userLatitude` and `userLongitude`, together. They are rounded to 2 decimals, about 1 km, before they are sent.
+
+If you set any of the last two, `userIp` is ignored.
 
 ## Errors
 

@@ -7,7 +7,7 @@ import java.time.Duration
  *
  * `@JvmOverloads` is load-bearing, not decoration: Kotlin default arguments do
  * not cross the Java boundary, so without it a Java caller has to pass all
- * seven arguments to set the two that are required.
+ * arguments to set the two that are required.
  */
 public data class LogDuckOptions @JvmOverloads constructor(
     /**
@@ -68,6 +68,14 @@ public data class LogDuckOptions @JvmOverloads constructor(
      * 127.0.0.1 and ::1 only. Anything else fails every send locally.
      */
     public val baseUrl: String = "https://api.logduck.com",
+
+    /**
+     * The user id for events that set none of their own (max 128), for an app
+     * with one signed-in user. Change it with [LogDuckClient.userId]. Leave it
+     * unset on a server that handles several users, and set
+     * [LogDuckEvent.userId] on each event instead.
+     */
+    public val userId: String? = null,
 )
 
 /** Where the client sends its warnings. */
