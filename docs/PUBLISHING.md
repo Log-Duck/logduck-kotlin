@@ -9,7 +9,7 @@ results still describe it, which is the single biggest source of confusion here.
 `build.gradle.kts` already targets the Portal:
 
 ```kotlin
-publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL, automaticRelease = true)
+publishToMavenCentral(automaticRelease = true)
 ```
 
 ## What the workflow needs
@@ -180,7 +180,7 @@ For a first-ever publish you may prefer to see the deployment in the Portal
 before it becomes permanent:
 
 ```kotlin
-publishToMavenCentral(SonatypeHost.CENTRAL_PORTAL, automaticRelease = false)
+publishToMavenCentral(automaticRelease = false)
 ```
 
 The upload then waits in **Publish → Deployments** as `VALIDATED`, and you press

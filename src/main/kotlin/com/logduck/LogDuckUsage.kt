@@ -10,18 +10,18 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.File
 import java.io.IOException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.time.Clock
 import java.time.Duration
 import java.time.Instant
 import java.time.format.DateTimeFormatter
 import java.util.Properties
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -39,12 +39,19 @@ public interface UsageStorage {
     public fun remove(key: String)
 }
 
-/** A [UsageStorage] in a properties file inside [dir], for a plain JVM. */
-public class FileUsageStorage(dir: File) : UsageStorage {
+/**
+ * A [UsageStorage] in a properties file inside [dir], for a plain JVM.
+ *
+ * Nothing touches the disk until the SDK's background thread first asks for a
+ * value, and nothing it does throws: a file it cannot read is logged to
+ * [logger] and replaced, and a failed write is logged and kept in memory.
+ */
+public class FileUsageStorage @JvmOverloads constructor(
+    dir: File,
+    private val logger: LogDuckLogger = StderrLogger,
+) : UsageStorage {
     private val file = File(dir, "logduck-usage.properties")
-    private val properties = Properties().apply {
-        if (file.exists()) file.inputStream().use(::load)
-    }
+    private val properties by lazy(::load)
 
     @Synchronized
     override fun get(key: String): String? = properties.getProperty(key)
@@ -60,117 +67,191 @@ public class FileUsageStorage(dir: File) : UsageStorage {
         if (properties.remove(key) != null) save()
     }
 
+    private fun load(): Properties {
+        val loaded = Properties()
+        if (!file.exists()) return loaded
+        return try {
+            file.inputStream().use(loaded::load)
+            loaded
+        } catch (error: Exception) {
+            logger.warn("usage: $file is unreadable; starting with empty storage", error)
+            Properties()
+        }
+    }
+
     private fun save() {
-        file.parentFile?.mkdirs()
-        file.outputStream().use { properties.store(it, null) }
+        try {
+            file.parentFile?.mkdirs()
+            val temp = File(file.parentFile, "${file.name}.tmp")
+            temp.outputStream().use { properties.store(it, null) }
+            replace(temp, file)
+        } catch (error: Exception) {
+            logger.warn("usage: could not save $file", error)
+        }
     }
 }
 
 /**
- * Configuration for [LogDuckUsage].
- *
- * `@JvmOverloads` so a Java caller can pass only the required arguments.
+ * Moves [temp] over [target] in one step, so a crash mid-write leaves either
+ * the old file or the new one, never a truncated one. A rename within one
+ * directory is atomic on Android and every Unix; Windows refuses to rename
+ * over an existing file, hence the second try.
  */
-public class LogDuckUsageOptions @JvmOverloads constructor(
-    /**
-     * A **client** key (`ld_...`) with "allow requests without an origin"
-     * switched on in the dashboard — an app sends no `Origin` header.
-     */
-    public val key: String,
-
-    /** The app identifier, e.g. the Android application id. Sent as `host`. */
-    public val appId: String,
-
-    /**
-     * Keeps the install id and the installed flag across launches. `null`
-     * keeps them in memory, so `app.install` is then sent on every launch.
-     */
-    public val storage: UsageStorage? = null,
-
-    /** Your app's version name, e.g. `BuildConfig.VERSION_NAME`. */
-    public val appVersion: String? = null,
-
-    /** The OS version, e.g. `Build.VERSION.RELEASE`. */
-    public val osVersion: String? = null,
-
-    /**
-     * Attached to every hit: at most ten lowercase keys with values of at most
-     * 256 characters. Never an identifier.
-     */
-    public val dimensions: Map<String, String>? = null,
-
-    /**
-     * Where hits that could not be sent wait for the next launch (at most 500,
-     * oldest dropped). `null` keeps them in memory only.
-     */
-    public val queueDir: File? = null,
-
-    /** API base URL. Override only for a self-hosted deployment or in tests. */
-    public val baseUrl: String = "https://api.logduck.com",
-
-    /** How long hits wait to be batched before a flush. */
-    public val flushInterval: Duration = Duration.ofSeconds(1),
-
-    /** Retry a foreground flush once on 5xx and network errors. */
-    public val retryEnabled: Boolean = true,
-
-    /** How hits are sent. */
-    public val transport: LogDuckTransport = HttpUrlConnectionTransport(),
-
-    /** Where warnings go. */
-    public val logger: LogDuckLogger = StderrLogger,
-
-    /** Injected for tests. */
-    public val clock: Clock = Clock.systemUTC(),
-)
+internal fun replace(temp: File, target: File) {
+    if (temp.renameTo(target)) return
+    target.delete()
+    if (!temp.renameTo(target)) throw IOException("could not replace $target")
+}
 
 /**
  * The usage surface for a native app: screen views and app lifecycle, for the
  * dashboard's Site tab. Hits are never events — no push, no webhooks, no alerts.
  *
  * ```kotlin
- * val usage = LogDuckUsage(LogDuckUsageOptions(key = "ld_...", appId = "com.example.app"))
+ * val usage = LogDuckUsage(key = "ld_...", appId = "com.example.app")
  * usage.open()
  * usage.screen("Checkout")
  * ```
  *
  * Anonymous until [consent]: nothing that identifies the device is stored, and
  * the session id lives in memory. Every method is safe from any thread and
- * returns at once — the work happens on one background daemon thread. Create
+ * returns at once — the work happens on background daemon threads. Create
  * one instance per process.
+ *
+ * Every hit carries its platform: `android` on Android, `jvm` anywhere else.
+ *
+ * Android: needs minSdk 26 (it uses `java.time`).
  */
-public class LogDuckUsage(private val options: LogDuckUsageOptions) {
-    private val url = "${options.baseUrl.trimEnd('/')}/v1/usage"
+public class LogDuckUsage internal constructor(
+    key: String?,
+    appId: String,
+    userId: String?,
+    storage: UsageStorage?,
+    private val appVersion: String?,
+    private val osVersion: String?,
+    queueDir: File?,
+    dimensions: Map<String, String>?,
+    baseUrl: String,
+    private val transport: LogDuckTransport,
+    private val logger: LogDuckLogger,
+    private val flushInterval: Duration,
+    private val retryEnabled: Boolean,
+    private val clock: Clock,
+) {
+    /**
+     * Creates the tracker. Only [key] and [appId] are required.
+     *
+     * @param key A **client** key (`ld_...`) with "allow requests without an
+     *   origin" switched on in the dashboard: an app sends no `Origin` header.
+     * @param appId The app identifier, e.g. the Android application id. Sent as
+     *   `host`, cut to the server's 253 characters.
+     * @param userId Your own id for the signed-in user, when you know it at
+     *   launch: every hit is linked to it, `app.open` included. For a sign-in
+     *   that happens later, use [identify].
+     * @param storage Keeps the install id and the installed flag across
+     *   launches. `null` keeps them in memory, so `app.install` is then sent on
+     *   every launch.
+     * @param appVersion Your app's version name, e.g. `BuildConfig.VERSION_NAME`.
+     * @param osVersion The OS version, e.g. `Build.VERSION.RELEASE`.
+     * @param queueDir Where hits that could not be sent wait for the next launch
+     *   (at most 500, oldest dropped). `null` keeps them in memory only. The
+     *   user id is left out of what is written there.
+     * @param dimensions Attached to every hit: at most ten lowercase keys with
+     *   values of at most 256 characters. Never an identifier.
+     * @param baseUrl Override only for a self-hosted deployment or in tests. An
+     *   absolute https URL; plain http only for localhost, 127.0.0.1 and ::1.
+     *   With anything else nothing is recorded.
+     * @param transport Swap the HTTP layer, mainly for tests.
+     * @param logger Where warnings go.
+     */
+    @JvmOverloads
+    public constructor(
+        key: String?,
+        appId: String,
+        userId: String? = null,
+        storage: UsageStorage? = null,
+        appVersion: String? = null,
+        osVersion: String? = null,
+        queueDir: File? = null,
+        dimensions: Map<String, String>? = null,
+        baseUrl: String = "https://api.logduck.com",
+        transport: LogDuckTransport = HttpUrlConnectionTransport(),
+        logger: LogDuckLogger = StderrLogger,
+    ) : this(
+        key, appId, userId, storage, appVersion, osVersion, queueDir, dimensions, baseUrl, transport, logger,
+        flushInterval = Duration.ofSeconds(1),
+        retryEnabled = true,
+        clock = Clock.systemUTC(),
+    )
+
+    /** `null` when `baseUrl` is unusable: then nothing is recorded. */
+    private val url: String? = LogDuckClient.endpoint(baseUrl, "/v1/usage")
+
+    /** Trimmed, as the events client does: a trailing newline would get every hit refused. */
+    private val key = key.orEmpty().trim()
     private val userAgent = "LogDuck-Kotlin/${LogDuckClient.SDK_VERSION}"
     private val json = Json
-    private val storage: UsageStorage = options.storage ?: MemoryStorage()
-    private val queueFile = options.queueDir?.let { File(it, "logduck-usage-queue.json") }
+    private val storage: UsageStorage = storage ?: MemoryStorage()
+    private val queueFile = queueDir?.let { File(it, "logduck-usage-queue.json") }
+    private val host = appId.take(HOST_LIMIT)
 
-    private val executor: ScheduledExecutorService =
-        Executors.newSingleThreadScheduledExecutor { runnable ->
-            Thread(runnable, "logduck-usage").apply { isDaemon = true }
-        }
+    private val threads = CopyOnWriteArraySet<Thread>()
+
+    // Owns the queue, the storage and the file. Never waits for the network, so
+    // a withdrawn consent or a save takes effect while a request hangs.
+    private val executor = ScheduledThreadPoolExecutor(1, daemon("logduck-usage")).apply {
+        removeOnCancelPolicy = true
+    }
+
+    // Performs the requests, one at a time.
+    private val network = Executors.newSingleThreadExecutor(daemon("logduck-usage-network"))
     private val closed = AtomicBoolean(false)
 
-    // Everything below is touched only on the executor thread.
+    // Everything below is touched only on the executor's thread.
     private val queue = ArrayDeque<JsonObject>()
     private var timer: ScheduledFuture<*>? = null
     private var dimensions: Map<String, String>? = null
     private var sessionId = randomId()
     private var backgroundedAt: Instant? = null
     private var installId: String? = null
-    private var userId: String? = null
+    private var userId: String? = cleanUserId(userId)
     private var lastScreen: String? = null
     private var opened = false
     private var persisted = false
     private var warnedRefused = false
 
+    /** Sends that failed since the last one that got through. */
+    private var failures = 0
+
+    /** A request is under way or about to be retried. */
+    private var sending = false
+
+    /** Asked to send while [sending]: look again when it is over. */
+    private var sendAgain = false
+
+    /** The most hits in the next request; lower after a 413, until a request succeeds. */
+    private var batchLimit = HITS_PER_REQUEST
+
+    /** close() was called: send everything, then stop the threads. */
+    private var closing = false
+    private var finalFlushDone = false
+
+    /** No send before this: the server answered 429 (or sent Retry-After). */
+    private var notBefore: Instant? = null
+
+    /** Bytes of `{"key":…,"hits":[]}`, the part of every body that is not a hit. */
+    private val bodyOverhead: Int by lazy { utf8Size(body(emptyList())) }
+
     init {
-        if (options.key.isEmpty()) warn("no key configured - every request will be refused")
-        if (options.appId.isEmpty()) warn("no appId configured - hits cannot be attributed")
+        if (this.key.isEmpty()) warn("no key configured - every request will be refused")
+        if (url == null) {
+            warn("baseUrl is not an absolute https URL (http only for localhost) - nothing is recorded")
+        }
+        if (appId.isEmpty()) warn("no appId configured - hits cannot be attributed")
+        if (appId.length > HOST_LIMIT) warn("appId is longer than $HOST_LIMIT characters - it is cut to fit")
         submit {
-            dimensions = cleanDimensions(options.dimensions)
-            installId = storage.get(INSTALL_ID_KEY)
+            this.dimensions = cleanDimensions(dimensions)
+            installId = this.storage.get(INSTALL_ID_KEY)
             loadQueue()
             if (queue.isNotEmpty()) scheduleTimer()
         }
@@ -180,11 +261,12 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      * Records a `screen.view`. [previous] defaults to the name passed to the
      * previous call in this session. A blank name is ignored.
      */
+    @JvmOverloads
     public fun screen(name: String, previous: String? = null) {
-        val at = options.clock.instant()
+        val at = clock.instant()
         val screen = name.trim().take(SCREEN_LIMIT)
         if (screen.isEmpty()) return
-        submit {
+        submit(hit = true) {
             val previousScreen = (previous ?: lastScreen)?.take(SCREEN_LIMIT)
             lastScreen = screen
             enqueue("screen.view", at) {
@@ -196,11 +278,14 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
     /**
      * Records `app.open`, once per process; the first time ever it is preceded
-     * by `app.install`. Call it from `Application.onCreate`.
+     * by `app.install`. On Android, call it when the app is first shown (the
+     * process lifecycle's `onStart`, before [foreground]), not from
+     * `Application.onCreate`: that also runs when a push or a background job
+     * starts the process.
      */
     public fun open() {
-        val at = options.clock.instant()
-        submit {
+        val at = clock.instant()
+        submit(hit = true) {
             if (opened) return@submit
             opened = true
             if (storage.get(INSTALLED_KEY) == null) {
@@ -217,8 +302,8 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      * minutes or more in the background a new session starts.
      */
     public fun foreground() {
-        val at = options.clock.instant()
-        submit {
+        val at = clock.instant()
+        submit(hit = true) {
             val since = backgroundedAt ?: return@submit
             if (Duration.between(since, at) >= SESSION_TIMEOUT) {
                 sessionId = randomId()
@@ -234,14 +319,14 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
      * No timer runs until [foreground].
      */
     public fun background() {
-        val at = options.clock.instant()
-        submit {
+        val at = clock.instant()
+        submit(hit = true) {
             backgroundedAt = at
             enqueue("app.background", at)
             cancelTimer()
-            // On disk before the send, in case the process dies during it.
+            // On disk at once: a request already under way may outlast the process.
             saveQueue()
-            sendBatches(background = true)
+            sendQueued()
         }
     }
 
@@ -270,10 +355,20 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
     /**
      * Links later hits to your own user id from a signed-in session, and marks
-     * them logged in. Stores nothing on the device. An empty string clears it.
+     * them logged in. The id is never written to the device: a hit that waits
+     * in `queueDir` for the next launch is sent without it. When the user is known at
+     * launch, pass `userId` to the constructor instead.
      */
     public fun identify(userId: String) {
-        submit { this.userId = userId.trim().take(USER_ID_LIMIT).ifEmpty { null } }
+        submit { this.userId = cleanUserId(userId) }
+    }
+
+    /**
+     * Forgets the user id, at sign-out: later hits are no longer linked to it.
+     * The install id is separate; `consent(false)` deletes that.
+     */
+    public fun clearIdentity() {
+        submit { userId = null }
     }
 
     /** Replaces the dimensions attached to every later hit. */
@@ -285,42 +380,67 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     public fun flush() {
         submit {
             cancelTimer()
-            sendBatches(background = false)
+            sendQueued()
         }
     }
 
-    /** Sends what is queued and stops the background thread. Later calls do nothing. */
-    public fun close() {
+    /**
+     * Sends what is queued and stops the background threads, waiting up to
+     * [timeout] (2 seconds by default) for that last send so a plain JVM does
+     * not exit before it.
+     * With `queueDir` set, the queue is written to disk before that send, so
+     * hits survive even when the process exits while it is still running.
+     * A hit recorded once close() has begun is saved there too, or, without
+     * `queueDir`, dropped with a warning. Later calls do nothing.
+     */
+    @JvmOverloads
+    public fun close(timeout: Duration = CLOSE_TIMEOUT) {
         if (!closed.compareAndSet(false, true)) return
         try {
             executor.execute {
+                closing = true
                 cancelTimer()
-                sendBatches(background = false)
+                saveQueue()
+                sendQueued()
             }
         } catch (_: RejectedExecutionException) {
         }
-        executor.shutdown()
+        // From one of the SDK's own threads (a logger, storage or transport
+        // calling back), waiting would only wait for ourselves.
+        if (Thread.currentThread() in threads) return
+        try {
+            // finish() shuts it down once the queue is dealt with.
+            executor.awaitTermination(timeout.toMillis(), TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
     }
 
-    /** Blocks until every task submitted so far has run. For tests. */
+    /** Blocks until every task submitted so far has run, and no request is under way. For tests. */
     internal fun awaitIdle() {
-        executor.submit {}.get(10, TimeUnit.SECONDS)
+        while (executor.submit<Boolean> { sending }.get(10, TimeUnit.SECONDS)) Thread.sleep(1)
     }
 
     // -- the queue -----------------------------------------------------------
 
-    private fun submit(task: () -> Unit) {
-        if (closed.get()) return
+    /** [hit]: whether [task] records a hit, which must not vanish without a word. */
+    private fun submit(hit: Boolean = false, task: () -> Unit) {
+        if (url == null) return
+        if (closed.get()) {
+            if (hit) warn("a hit was dropped: close() was called")
+            return
+        }
         try {
             executor.execute {
                 try {
                     task()
                 } catch (error: Exception) {
-                    options.logger.warn("usage: ${error.message}", error)
+                    logger.warn("usage: ${error.message}", error)
                 }
             }
         } catch (_: RejectedExecutionException) {
             // Closed concurrently.
+            if (hit) warn("a hit was dropped: close() was called")
         }
     }
 
@@ -330,11 +450,11 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                 put("id", randomId())
                 put("type", type)
                 put("time", DateTimeFormatter.ISO_INSTANT.format(at))
-                put("platform", "android")
-                put("host", options.appId)
+                put("platform", PLATFORM)
+                put("host", host)
                 put("sessionid", sessionId)
-                options.appVersion?.let { put("appversion", it.take(VERSION_LIMIT)) }
-                options.osVersion?.let { put("osversion", it.take(VERSION_LIMIT)) }
+                appVersion?.let { put("appversion", it.take(VERSION_LIMIT)) }
+                osVersion?.let { put("osversion", it.take(VERSION_LIMIT)) }
                 put("sdkversion", LogDuckClient.SDK_VERSION)
                 put("samplerate", 1)
                 dimensions?.let { map ->
@@ -350,11 +470,22 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         )
         while (queue.size > QUEUE_LIMIT) queue.removeFirst()
 
+        // Recorded after close()'s final send: nothing will send it now.
+        if (finalFlushDone) {
+            if (queueFile != null) {
+                saveQueue()
+            } else {
+                queue.removeLast()
+                warn("a hit was dropped: it arrived after close() had sent the queue")
+            }
+            return
+        }
+
         // In the background only background() itself sends, once.
         if (backgroundedAt != null) return
-        if (queue.size >= HITS_PER_REQUEST) {
+        if (queue.size >= HITS_PER_REQUEST && !held()) {
             cancelTimer()
-            sendBatches(background = false)
+            sendQueued()
         } else {
             scheduleTimer()
         }
@@ -362,13 +493,16 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
     private fun scheduleTimer() {
         if (timer != null || closed.get()) return
+        // Not before a rate limit has lapsed.
+        val hold = notBefore?.let { Duration.between(clock.instant(), it) }
+        val delay = maxOf(flushInterval, hold ?: Duration.ZERO)
         timer = try {
             executor.schedule(
                 {
                     timer = null
-                    sendBatches(background = false)
+                    sendQueued()
                 },
-                options.flushInterval.toMillis(),
+                delay.toMillis(),
                 TimeUnit.MILLISECONDS,
             )
         } catch (_: RejectedExecutionException) {
@@ -382,75 +516,160 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     }
 
     /**
-     * In the foreground, sends batch after batch until the queue is empty or a
-     * send fails. In the background, sends one batch, without a retry: one
-     * network call per [background].
+     * Starts sending the queue, unless a request is under way already. In the
+     * foreground it goes on until the queue is empty or a send fails. In the
+     * background it makes one request, without a retry, per [background].
      */
-    private fun sendBatches(background: Boolean) {
-        var failed = false
-        while (queue.isNotEmpty()) {
-            val batch = queue.take(HITS_PER_REQUEST)
-            when (send(batch, retry = options.retryEnabled && !background)) {
-                Outcome.Sent -> repeat(batch.size) { queue.removeFirst() }
-                Outcome.Refused -> repeat(batch.size) { queue.removeFirst() }
-                Outcome.Failed -> failed = true
-            }
-            if (failed || background) break
+    private fun sendQueued() {
+        if (sending) {
+            sendAgain = true
+            return
         }
-        // Hits that are still here wait for the next flush; nothing reschedules
-        // it, so an offline device does not wake up every second to fail again.
-        if (failed || background || persisted) saveQueue()
+        sendAgain = false
+        if (queue.isEmpty() || held()) return settle()
+        sending = true
+        attempt(1)
     }
 
-    private enum class Outcome { Sent, Refused, Failed }
+    /** Whether sends are limited to one request, because the app is in the background. */
+    private fun inBackground() = backgroundedAt != null && !closing
 
-    private fun send(batch: List<JsonObject>, retry: Boolean): Outcome {
+    /**
+     * One request. The batch is taken from the queue each time, a retry
+     * included, so what consent(false) stripped in the meantime stays out; the
+     * hits stay queued, and on disk, until the server has answered.
+     */
+    private fun attempt(number: Int) {
+        val batch = queue.take(batchSize())
         val request = TransportRequest(
-            url = url,
+            url = url!!,
             headers = mapOf("Content-Type" to "text/plain", "User-Agent" to userAgent),
-            body = json.encodeToString(
-                JsonObject.serializer(),
-                buildJsonObject {
-                    put("key", options.key)
-                    put("hits", JsonArray(batch))
-                },
-            ),
+            body = body(batch),
         )
-        val maxAttempts = if (retry) 2 else 1
-
-        for (attempt in 1..maxAttempts) {
-            val decision = try {
-                val response = options.transport.perform(request)
-                RetryPolicy.decide(
-                    status = response.status,
-                    retryAfterHeader = response.header("Retry-After"),
-                    body = response.body,
-                    attempt = attempt,
-                    maxAttempts = maxAttempts,
-                    // Never wait out a rate-limit window on this thread; the
-                    // hits stay queued instead.
-                    maxRetryDelay = Duration.ZERO,
-                )
-            } catch (error: Exception) {
-                RetryPolicy.decideTransportFailure(error, attempt, maxAttempts)
-            }
-
-            when (decision) {
-                RetryDecision.Succeed -> return Outcome.Sent
-                is RetryDecision.Retry -> Thread.sleep(decision.delay.toMillis())
-                is RetryDecision.Fail -> {
-                    val status = decision.error.status
-                    if (status == null || status == 429 || status >= 500) return Outcome.Failed
-                    if (!warnedRefused) {
-                        warnedRefused = true
-                        warn("the server answered $status; these hits are not being recorded", decision.error)
-                    }
-                    return Outcome.Refused
+        val maxAttempts = if (retryEnabled && !inBackground()) 2 else 1
+        saveQueue()
+        network.execute {
+            val (decision, hold) = perform(request, number, maxAttempts)
+            executor.execute {
+                try {
+                    handle(batch, number, decision, hold)
+                } catch (error: Exception) {
+                    // From the app's own logger.
+                    sending = false
+                    settle()
                 }
             }
         }
-        return Outcome.Failed
     }
+
+    /** On the network thread: performs [request] and decides what its outcome means. */
+    private fun perform(request: TransportRequest, attempt: Int, maxAttempts: Int): Pair<RetryDecision, Duration?> =
+        try {
+            val response = transport.perform(request)
+            val retryAfterHeader = response.header("Retry-After")
+            val decision = RetryPolicy.decide(
+                status = response.status,
+                retryAfterHeader = retryAfterHeader,
+                body = response.body,
+                attempt = attempt,
+                maxAttempts = maxAttempts,
+                // A rate limit is never waited out here; the hits stay queued.
+                maxRetryDelay = Duration.ZERO,
+            )
+            val hold = when {
+                response.status == 429 -> (decision as? RetryDecision.Fail)?.error?.retryAfter
+                response.status >= 500 -> RetryPolicy.parseRetryAfterOrNull(retryAfterHeader)
+                else -> null
+            }
+            decision to hold
+        } catch (error: Exception) {
+            RetryPolicy.decideTransportFailure(error, attempt, maxAttempts) to null
+        }
+
+    private fun handle(batch: List<JsonObject>, number: Int, decision: RetryDecision, hold: Duration?) {
+        if (decision is RetryDecision.Retry) {
+            executor.schedule({ attempt(number + 1) }, decision.delay.toMillis(), TimeUnit.MILLISECONDS)
+            return
+        }
+        sending = false
+        val status = (decision as? RetryDecision.Fail)?.error?.status
+        val failed = decision is RetryDecision.Fail && (status == null || status == 429 || status >= 500)
+        val split = status == 413 && batch.size > 1
+        when {
+            split -> batchLimit = batch.size / 2
+            // Every device on this key shares the limiter, so sending again
+            // before the window ends only extends it. Capped, because an absurd
+            // header would overflow Instant.
+            failed -> {
+                hold?.let { notBefore = clock.instant().plus(minOf(it, MAX_HOLD)) }
+                if (++failures == 3) {
+                    warn("sending failed three times in a row; hits are kept and sent later", decision.error)
+                }
+            }
+            else -> {
+                failures = 0
+                batchLimit = HITS_PER_REQUEST
+                val done = batch.mapTo(HashSet()) { it["id"] }
+                queue.removeAll { it["id"] in done }
+                if (status == 413) {
+                    warn("a hit was dropped: the server refused it as too large")
+                } else if (decision is RetryDecision.Fail && !warnedRefused) {
+                    warnedRefused = true
+                    warn("the server answered $status; these hits are not being recorded", decision.error)
+                }
+            }
+        }
+        // Nothing reschedules a failed send, so an offline device does not wake
+        // up every second to fail again: the hits wait for the next flush.
+        if (split || sendAgain || (!failed && !inBackground())) sendQueued() else settle()
+    }
+
+    /** Nothing more to send for now. */
+    private fun settle() {
+        if (persisted || queue.isNotEmpty()) saveQueue()
+        if (!closing || finalFlushDone) return
+        finalFlushDone = true
+        if (queue.isNotEmpty() && queueFile == null) {
+            warn("${queue.size} hits were dropped: they could not be sent before close()")
+        }
+        network.shutdown()
+        // Hits recorded during close() are still in the executor, and still run.
+        executor.shutdown()
+    }
+
+    /** Whether a rate limit still holds sends back. */
+    private fun held(): Boolean {
+        val until = notBefore ?: return false
+        if (clock.instant() < until) return true
+        notBefore = null
+        return false
+    }
+
+    /**
+     * How many hits from the front make one request: at most
+     * [batchLimit], and at most [MAX_BODY_BYTES] of body. Always at least
+     * one, so an oversized hit is still tried, and dropped on its 413.
+     */
+    private fun batchSize(): Int {
+        var bytes = bodyOverhead
+        var count = 0
+        for (hit in queue) {
+            if (count == batchLimit) break
+            val size = utf8Size(json.encodeToString(JsonObject.serializer(), hit)) + if (count > 0) 1 else 0
+            if (count > 0 && bytes + size > MAX_BODY_BYTES) break
+            bytes += size
+            count++
+        }
+        return count
+    }
+
+    private fun body(batch: List<JsonObject>): String = json.encodeToString(
+        JsonObject.serializer(),
+        buildJsonObject {
+            put("key", key)
+            put("hits", JsonArray(batch))
+        },
+    )
 
     // -- offline persistence -------------------------------------------------
 
@@ -479,13 +698,11 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                 // Written whole to a temporary file, then renamed over the
                 // queue, so a crash mid-write never leaves a truncated file.
                 val temp = File(file.parentFile, "${file.name}.tmp")
-                temp.writeText(json.encodeToString(JsonArray.serializer(), JsonArray(queue.toList())))
-                Files.move(
-                    temp.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
+                // Without the user id: it is personal data, and the app may keep it
+                // off the device on purpose.
+                val hits = JsonArray(queue.map { JsonObject(it - "userid") })
+                temp.writeText(json.encodeToString(JsonArray.serializer(), hits))
+                replace(temp, file)
                 persisted = true
             }
         } catch (error: IOException) {
@@ -512,8 +729,14 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         return out.ifEmpty { null }
     }
 
+    private fun daemon(name: String) = ThreadFactory { runnable ->
+        Thread(runnable, name).apply { isDaemon = true }.also(threads::add)
+    }
+
+    private fun utf8Size(text: String): Int = text.toByteArray(Charsets.UTF_8).size
+
     private fun warn(message: String, error: Throwable? = null) {
-        options.logger.warn("usage: $message", error)
+        logger.warn("usage: $message", error)
     }
 
     private class MemoryStorage : UsageStorage {
@@ -525,6 +748,22 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
     internal companion object {
         const val HITS_PER_REQUEST = 50
+
+        /** The server answers 413 to a body over 64 KiB. */
+        const val MAX_BODY_BYTES = 65_536
+        const val HOST_LIMIT = 253
+
+        /** Trimmed and cut to the server's limit; null when nothing is left. */
+        fun cleanUserId(userId: String?): String? = userId?.trim()?.take(USER_ID_LIMIT)?.ifEmpty { null }
+
+        /** As the server names them (`HIT_PLATFORMS` in its `hit.ts`); it stores any other as `other`. */
+        val PLATFORM: String = platformOf(System.getProperty("java.vm.name"))
+
+        /** Android's runtime calls itself Dalvik, ART included. */
+        fun platformOf(vmName: String?): String = if (vmName == "Dalvik") "android" else "jvm"
+        // Under Android's 5-second ANR threshold, in case close() is called on
+        // the main thread.
+        val CLOSE_TIMEOUT: Duration = Duration.ofSeconds(2)
         const val QUEUE_LIMIT = 500
         const val SCREEN_LIMIT = 128
         const val USER_ID_LIMIT = 128
@@ -534,6 +773,9 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         const val INSTALL_ID_KEY = "logduck.installid"
         const val INSTALLED_KEY = "logduck.installed"
         val SESSION_TIMEOUT: Duration = Duration.ofMinutes(30)
+
+        /** The longest `Retry-After` honoured. */
+        val MAX_HOLD: Duration = Duration.ofDays(31)
         private val DIMENSION_KEY = Regex("^[a-z][a-z0-9_]{0,63}$")
 
         // Copied from RESERVED_DIMENSION_KEYS in the LogDuck server's

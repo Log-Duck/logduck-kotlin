@@ -4,6 +4,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Weekly, so a new JDK or a dependency change upstream shows up here rather
+  # than in a customer's build.
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,24 +21,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The library targets Java 11 bytecode; these are the JDKs it has to
-        # keep working under. Gradle downloads the 11 toolchain it compiles
-        # against regardless of which one runs the build.
-        java: ["11", "17", "21"]
+        # The library targets Java 11 bytecode; these are the JDKs the tests
+        # run on (via -PtestJdk; without it they would run on the 11 toolchain
+        # it compiles with). Gradle 9 needs 17+ to run at all, so 11 is not a
+        # runner here: the bytecode check below holds that line.
+        java: ["17", "21", "25"]
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
-      - run: ./gradlew build --console=plain
+      - run: ./gradlew build -PtestJdk=${{ matrix.java }} --console=plain
 
       - if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-java-${{ matrix.java }}
           path: build/reports/tests/test/
@@ -45,12 +51,12 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
       # The published jar must carry Java 11 bytecode. A toolchain
       # misconfiguration silently produces a newer class file version, which
@@ -69,3 +75,32 @@ jobs:
             echo "::error::Expected Java 11 bytecode (major 55), got major $major."
             exit 1
           fi
+
+  # The README promises Kotlin 2.1+. A dependency bump that drags kotlin-stdlib
+  # past the 2.2 line breaks that without failing anything above, so compile
+  # and run a tiny consumer on Kotlin 2.1 against the artifact as published.
+  consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Gradle 8.13 for the consumer: the Kotlin 2.1 Gradle plugin predates
+      # Gradle 9. The library's own build still runs through the wrapper.
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.13"
+
+      - name: Publish to a repository inside the workspace
+        run: ./gradlew publishToMavenLocal -Dmaven.repo.local="$GITHUB_WORKSPACE/build/consumer-repo" --console=plain
+
+      - name: Compile and run the consumer on Kotlin 2.1
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' build.gradle.kts)
+          gradle -p consumer-check run --console=plain \
+            -PlogduckRepo="$GITHUB_WORKSPACE/build/consumer-repo" -PlogduckVersion="$v"

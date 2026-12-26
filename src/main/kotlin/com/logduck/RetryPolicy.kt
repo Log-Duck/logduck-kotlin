@@ -1,5 +1,9 @@
 package com.logduck
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import java.time.Duration
 import java.time.Instant
 import java.time.ZonedDateTime
@@ -45,6 +49,30 @@ internal object RetryPolicy {
     ): RetryDecision {
         if (status in 200..299) return RetryDecision.Succeed
 
+        val error = ServerError.parse(body)
+
+        // The monthly event cap is a 429 too, but nothing clears it before the
+        // billing cycle resets: retrying, or waiting a minute and retrying, only
+        // adds load. Its Retry-After is the time to that reset, when known.
+        if (status == 429 && error.code == LogDuckException.EVENT_CAP_EXCEEDED) {
+            val resetsAt = error.resetsAt
+            val message = if (resetsAt != null) {
+                "Monthly event cap reached for this project; resets at $resetsAt."
+            } else {
+                "Monthly event cap reached for this project; it resets with the billing cycle."
+            }
+            return RetryDecision.Fail(
+                LogDuckException(
+                    message,
+                    status,
+                    body,
+                    parseRetryAfterOrNull(retryAfterHeader),
+                    error.code,
+                ),
+                "event dropped: ${message.replaceFirstChar { it.lowercase() }}",
+            )
+        }
+
         // 429 is the one 4xx worth retrying: the server tells us when its
         // window resets, and the unchanged Idempotency-Key makes it safe.
         if (status == 429) {
@@ -60,19 +88,21 @@ internal object RetryPolicy {
             return RetryDecision.Fail(
                 LogDuckException(
                     "Rate limit exceeded. Retry after ${seconds}s.",
-                    status = status,
-                    body = body,
-                    retryAfter = retryAfter,
+                    status,
+                    body,
+                    retryAfter,
+                    error.code,
                 ),
                 "event dropped: rate limit exceeded, retry after ${seconds}s",
             )
         }
 
-        // Any other 4xx is our fault and will fail identically next time.
-        if (status in 400..499) {
-            val message = clientErrorMessage(status)
+        // Any other 4xx is our fault and will fail identically next time. A
+        // 1xx or 3xx is not something a retry changes either.
+        if (status < 500) {
+            val message = error.message ?: clientErrorMessage(status)
             return RetryDecision.Fail(
-                LogDuckException(message, status = status, body = body),
+                LogDuckException(message, status, body, code = error.code),
                 "event failed: $message",
             )
         }
@@ -84,13 +114,15 @@ internal object RetryPolicy {
             )
         }
 
+        val failure = "Request failed with status $status after ${attempts(maxAttempts)}"
         return RetryDecision.Fail(
             LogDuckException(
-                "Request failed with status $status after $maxAttempts attempts",
-                status = status,
-                body = body,
+                error.message?.let { "$it ($failure)" } ?: failure,
+                status,
+                body,
+                code = error.code,
             ),
-            "event failed after $maxAttempts attempts",
+            "event failed after ${attempts(maxAttempts)}",
         )
     }
 
@@ -109,10 +141,10 @@ internal object RetryPolicy {
 
         return RetryDecision.Fail(
             LogDuckException(
-                "${error.message} (after $maxAttempts attempts)",
+                "${error.message} (after ${attempts(maxAttempts)})",
                 cause = error,
             ),
-            "event failed after $maxAttempts attempts: ${error.message}",
+            "event failed after ${attempts(maxAttempts)}: ${error.message}",
         )
     }
 
@@ -123,9 +155,13 @@ internal object RetryPolicy {
      * form as unparseable would fall back to a full minute and delay events
      * that were only seconds from being sendable.
      */
-    fun parseRetryAfter(header: String?, now: Instant = Instant.now()): Duration {
+    fun parseRetryAfter(header: String?, now: Instant = Instant.now()): Duration =
+        parseRetryAfterOrNull(header, now) ?: RETRY_AFTER_FALLBACK
+
+    /** As [parseRetryAfter], but `null` when the header is missing or unreadable. */
+    fun parseRetryAfterOrNull(header: String?, now: Instant = Instant.now()): Duration? {
         val value = header?.trim()
-        if (value.isNullOrEmpty()) return RETRY_AFTER_FALLBACK
+        if (value.isNullOrEmpty()) return null
 
         value.toLongOrNull()?.let { seconds ->
             return if (seconds > 0) Duration.ofSeconds(seconds) else Duration.ZERO
@@ -136,14 +172,52 @@ internal object RetryPolicy {
             val wait = Duration.between(now, date.toInstant())
             if (wait.isNegative) Duration.ZERO else wait
         } catch (_: DateTimeParseException) {
-            RETRY_AFTER_FALLBACK
+            null
         }
     }
 
+    private fun attempts(count: Int): String = if (count == 1) "1 attempt" else "$count attempts"
+
+    /** Used only when the response body carries no message of its own. */
     private fun clientErrorMessage(status: Int): String = when (status) {
         400 -> "Validation error"
-        401 -> "Invalid API key"
-        403 -> "API key expired or unauthorized"
+        401 -> "API key missing, invalid, expired or revoked"
+        403 -> "Refused: the project or environment is archived, or this key does not allow this origin"
+        413 -> "Payload too large"
         else -> "Request failed with status $status"
+    }
+}
+
+/**
+ * The `error` object of a LogDuck error body:
+ * `{"error":{"code":"…","message":"…","details":{…}}}`. Every field is
+ * optional, and a body that is not JSON at all (a proxy's HTML page) reads as
+ * empty rather than failing.
+ */
+internal data class ServerError(
+    val code: String?,
+    val message: String?,
+    val resetsAt: String?,
+) {
+    companion object {
+        private val EMPTY = ServerError(null, null, null)
+
+        fun parse(body: String): ServerError {
+            if (body.isBlank()) return EMPTY
+            val error = try {
+                Json.parseToJsonElement(body).jsonObject["error"] as? JsonObject
+            } catch (_: Exception) {
+                null
+            } ?: return EMPTY
+            val details = error["details"] as? JsonObject
+            return ServerError(
+                code = error.text("code"),
+                message = error.text("message"),
+                resetsAt = details?.text("resetsAt"),
+            )
+        }
+
+        private fun JsonObject.text(key: String): String? =
+            (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.ifBlank { null }
     }
 }

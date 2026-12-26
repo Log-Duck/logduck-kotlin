@@ -52,6 +52,19 @@ class HttpUrlConnectionTransportTest {
         server.stop(0)
     }
 
+    @Test
+    fun `a redirect is reported, not followed`() {
+        respond = { exchange ->
+            exchange.responseHeaders.add("Location", "$baseUrl/v1/events?moved")
+            respondWith(exchange, 302, "")
+        }
+        val response = HttpUrlConnectionTransport().perform(
+            TransportRequest("$baseUrl/v1/events", mapOf("X-API-Key" to "ld_test"), "{}"),
+        )
+        assertEquals(302, response.status)
+        assertEquals(1, received.size)
+    }
+
     private fun accept(exchange: HttpExchange) {
         val payload =
             """{"success":true,"eventId":"evt_live","time":"2026-08-02T09:00:00.000Z"}"""
@@ -71,14 +84,12 @@ class HttpUrlConnectionTransportTest {
     }
 
     private fun client(throwOnError: Boolean = false) = LogDuckClient(
-        options = LogDuckOptions(
-            apiKey = "ld_live_key",
-            source = "transport-test",
-            throwOnError = throwOnError,
-            retryEnabled = false,
-            baseUrl = baseUrl,
-            timeout = Duration.ofSeconds(5),
-        ),
+        apiKey = "ld_live_key",
+        source = "transport-test",
+        throwOnError = throwOnError,
+        retryEnabled = false,
+        baseUrl = baseUrl,
+        timeout = Duration.ofSeconds(5),
         logger = LogDuckLogger { _, _ -> },
     )
 
@@ -137,13 +148,11 @@ class HttpUrlConnectionTransportTest {
     fun `a connection failure is reported, not thrown raw`() = runTest {
         // Point at a port nothing is listening on.
         val unreachable = LogDuckClient(
-            options = LogDuckOptions(
-                apiKey = "ld_k",
-                source = "s",
-                retryEnabled = false,
-                baseUrl = "http://127.0.0.1:1",
-                timeout = Duration.ofSeconds(2),
-            ),
+            apiKey = "ld_k",
+            source = "s",
+            retryEnabled = false,
+            baseUrl = "http://127.0.0.1:1",
+            timeout = Duration.ofSeconds(2),
             logger = LogDuckLogger { _, _ -> },
         )
 

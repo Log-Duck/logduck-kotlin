@@ -32,6 +32,11 @@ public fun interface LogDuckTransport {
 /**
  * The default transport.
  *
+ * Its [timeout] is its own: connect and read timeouts on the connection, which
+ * end an attempt the client has already stopped waiting for. [LogDuckClient]
+ * builds one from its own `timeout`; pass the same value when you build
+ * one yourself.
+ *
  * Built on [HttpURLConnection] rather than `java.net.http.HttpClient` so the
  * same artifact works on Android, where the newer client does not exist at any
  * API level. It also keeps the dependency list to coroutines and serialization.
@@ -46,8 +51,14 @@ public class HttpUrlConnectionTransport(
         return try {
             connection.requestMethod = "POST"
             connection.doOutput = true
-            connection.connectTimeout = timeout.toMillis().toInt()
-            connection.readTimeout = timeout.toMillis().toInt()
+            // The API never redirects, and following one would hand X-API-Key
+            // to wherever it points.
+            connection.instanceFollowRedirects = false
+            // 0 is HttpURLConnection's "no limit", which is what a zero,
+            // negative or too-long timeout means everywhere in this SDK.
+            val millis = LogDuckClient.asLimit(timeout)?.toInt() ?: 0
+            connection.connectTimeout = millis
+            connection.readTimeout = millis
             request.headers.forEach(connection::setRequestProperty)
 
             connection.outputStream.use { it.write(request.body.toByteArray(Charsets.UTF_8)) }
