@@ -104,6 +104,10 @@ Length limits count UTF-16 code units (`String.length`), as the server does. A
 else unrecognised is sent as its `toString()`. Send an integer above 2^53 as a
 string: the server reads JSON numbers as doubles and would round it.
 
+The server answers 400 to an empty field name in `data`, one that starts and ends
+with two underscores, more than 20 levels, and field names of over 1,300 bytes
+together.
+
 **`message` is what a push notification shows.** Without it the body falls back
 to listing the first few `data` keys, which reads like `total: 4999, currency:
 NOK` rather than "Order placed on the Pro plan".
