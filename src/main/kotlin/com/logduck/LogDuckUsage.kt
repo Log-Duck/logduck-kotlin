@@ -688,7 +688,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         const val MAX_BODY_BYTES = 65_536
         const val HOST_LIMIT = 253
 
-        /** As the server names them (`HIT_PLATFORMS` in its `hit.ts`); it drops a hit from any other. */
+        /** As the server names them (`HIT_PLATFORMS` in its `hit.ts`); it stores any other as `other`. */
         val PLATFORM: String = platformOf(System.getProperty("java.vm.name"))
 
         /** Android's runtime calls itself Dalvik, ART included. */
