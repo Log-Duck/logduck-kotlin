@@ -270,7 +270,7 @@ class LogDuckClientTest {
             LogDuckEvent(type = "a".repeat(101)),
             LogDuckEvent(type = "ok", subject = "a".repeat(501)),
             LogDuckEvent(type = "ok", sessionId = "a".repeat(257)),
-            LogDuckEvent(type = "ok", emoji = "a".repeat(11)),
+            LogDuckEvent(type = "ok", emoji = "a".repeat(33)),
         )
 
         for (event in cases) {
@@ -941,5 +941,82 @@ class LogDuckClientTest {
         assertIs<SocketTimeoutException>(error.cause)
         assertTrue(error.message!!.endsWith("(after 1 attempt)"), error.message)
         assertTrue(elapsed < Duration.ofMillis(1_500), "took $elapsed")
+    }
+
+    // -- threads --------------------------------------------------------------
+
+    @Test
+    fun `a hanging server holds neither the limit nor the app's own dispatcher`() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        val client = LogDuckClient(
+            apiKey = "ld_test",
+            source = "tests",
+            retryEnabled = false,
+            timeout = Duration.ofSeconds(1),
+            transport = LogDuckTransport {
+                release.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                error("unreachable")
+            },
+            logger = { _, _ -> },
+        )
+        try {
+            val started = System.nanoTime()
+            val sends = List(300) { client.sendAsync(LogDuckEvent(type = "a.b")) }
+            Thread.sleep(200)
+            // The app's own work still runs while every request hangs.
+            kotlinx.coroutines.runBlocking {
+                kotlinx.coroutines.withTimeout(500) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {}
+                }
+            }
+            sends.forEach { assertNull(it.get(10, java.util.concurrent.TimeUnit.SECONDS)) }
+            assertTrue(Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(3))
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun `sendAsync reads the event and the default user before it returns`() {
+        val bodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val client = LogDuckClient(
+            apiKey = "ld_test",
+            source = "tests",
+            transport = LogDuckTransport { request ->
+                bodies += request.body
+                TransportResponse(200, """{"success":true,"eventId":"e","time":"t"}""", emptyMap())
+            },
+        )
+        val data = HashMap<String, Any?>()
+        val sends = List(500) {
+            client.userId = "user_$it"
+            data["n"] = it
+            client.sendAsync(LogDuckEvent(type = "a.b", subject = "$it", data = data))
+        }
+        sends.forEach { it.get(10, java.util.concurrent.TimeUnit.SECONDS) }
+
+        assertEquals(500, bodies.size)
+        for (body in bodies) {
+            val n = Regex(""""subject":"(\d+)"""").find(body)!!.groupValues[1]
+            assertTrue(""""userid":"user_$n"""" in body && """"n":$n""" in body, body)
+        }
+    }
+
+    @Test
+    fun `a missing key and a key a header cannot carry fail without a request`() {
+        for (key in listOf(null, "ld_\u00e6", "ld_\u2026")) {
+            val warnings = mutableListOf<String>()
+            val client = LogDuckClient(
+                apiKey = key,
+                source = "tests",
+                transport = LogDuckTransport { error("must not be called") },
+                logger = { message, error -> warnings += "$message $error" },
+            )
+            assertNull(client.sendBlocking(LogDuckEvent(type = "a.b")))
+            assertFalse(client.validateConfiguration())
+            if (key != null) assertTrue(warnings.none { key in it })
+        }
+        val noSource = LogDuckClient("ld_test", null, transport = LogDuckTransport { error("must not be called") }, logger = silent)
+        assertNull(noSource.sendBlocking(LogDuckEvent(type = "a.b")))
     }
 }

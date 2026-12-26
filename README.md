@@ -48,8 +48,11 @@ logduck.sendAsync(
         .message("Order placed on the Pro plan")
         .data(Map.of("total", 4999))
         .build()
-);
+).join();
 ```
+
+`join()` waits for the result. Leave it out in a server or an app that keeps
+running; a short program would exit before the event is sent.
 
 `sendBlocking` blocks the calling thread — keep it off Android's main thread.
 
@@ -87,7 +90,7 @@ logduck.send(
         time = Instant.now(),                       // optional — defaults to when the server received it
         data = mapOf("total" to 4999, "currency" to "NOK"), // optional — strings, numbers, booleans, nulls,
                                                     //   lists, arrays, nested maps; max 56 KiB as JSON
-        emoji = "🛒",                                // optional — shown next to the event, max 10 chars
+        emoji = "🛒",                                // optional — shown next to the event, max 32 chars
         userId = "user_42",                         // optional — who did it, max 128 chars; more under The end user
     )
 )
@@ -98,7 +101,8 @@ to share between threads.
 
 Length limits count UTF-16 code units (`String.length`), as the server does. A
 `data` value JSON cannot carry — `NaN`, infinity — is sent as `null`; anything
-else unrecognised is sent as its `toString()`.
+else unrecognised is sent as its `toString()`. Send an integer above 2^53 as a
+string: the server reads JSON numbers as doubles and would round it.
 
 **`message` is what a push notification shows.** Without it the body falls back
 to listing the first few `data` keys, which reads like `total: 4999, currency:
@@ -133,7 +137,7 @@ logduck.send(
 
 **Where the user is.** An event from your server is otherwise placed where the server is. Send one of these:
 
-- `userIp`: the user's address, for example from `X-Forwarded-For`. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in an app on the user's own device, where LogDuck already sees the address.
+- `userIp`: the user's address, for example the first address in `X-Forwarded-For`, without a port. LogDuck looks up the location and does not store the address. It is personal data, so your privacy notice should say that you send it. Leave it out in an app on the user's own device, where LogDuck already sees the address.
 - `userCountry` (two-letter code), with `userRegion` and `userCity` by name. Add the region when the city's name is not unique in its country.
 - `userLatitude` and `userLongitude`, together. They are rounded to 2 decimals, about 1 km, before they are sent.
 
@@ -185,7 +189,8 @@ try {
 ```
 
 `LogDuckException` carries `status`, `body`, `retryAfter` and `code`, the
-server's error code. Its message is the server's when the response has one.
+server's error code. Its message is the server's own when the response has one,
+except on a 429, where it also says how long to wait.
 
 | Status | `code` | Meaning |
 |---|---|---|
@@ -197,7 +202,7 @@ server's error code. Its message is the server's when the response has one.
 | 429 | `EVENT_CAP_EXCEEDED` | The project's monthly event cap is reached; `retryAfter` is the time to the reset, or `null` if unknown |
 
 Problems the SDK catches before sending — a field too long, `data` over 56 KiB,
-an API key that is empty or holds a control character, a `baseUrl` that is not
+an API key that is missing, empty or not printable ASCII, a `baseUrl` that is not
 https (plain http is allowed for localhost only) — fail the same way, with status
 400 and no `code`, and are never retried. A whole request body over 64 KiB is
 refused before sending too, with status 413 and `PAYLOAD_TOO_LARGE`.
@@ -290,7 +295,8 @@ Going direct means you take on what the SDK handles: generating a valid
 tab. These are hits, not events: no push, no webhooks, no alerts.
 
 It needs a **client** key with **allow requests without an origin** switched on
-in the dashboard — an app sends no `Origin` header. Not your server API key.
+in the dashboard — an app sends no `Origin` header. Not your server API key. An
+Android app also needs the `android.permission.INTERNET` permission.
 
 The lifecycle wiring below uses `ProcessLifecycleOwner`, from
 `androidx.lifecycle:lifecycle-process`:
@@ -328,10 +334,12 @@ class App : Application() {
             queueDir = File(filesDir, "logduck"),   // optional — keeps unsent hits across launches
             // userId = "user_42",                   // optional — the signed-in user, if known at launch
         )
-        usage.open()
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
-            override fun onStart(owner: LifecycleOwner) = usage.foreground()
+            override fun onStart(owner: LifecycleOwner) {
+                usage.open()        // counts once per process
+                usage.foreground()
+            }
             override fun onStop(owner: LifecycleOwner) = usage.background()
         })
     }
@@ -340,6 +348,9 @@ class App : Application() {
 // In each screen:
 usage.screen("Checkout")
 ```
+
+Call `open()` there and not in `onCreate`, which also runs when a push or a
+background job starts the process without showing the app.
 
 The SDK has no Android dependency, so it installs no hooks of its own — the
 observer above is the wiring. On a plain JVM, use `FileUsageStorage(dir)` and
@@ -360,17 +371,19 @@ the first one queues. `background()` sends at once, in one request, and no
 timer runs until `foreground()`. A failed send keeps the hits for the next one
 (up to 500, on disk when `queueDir` is set); after a 429 nothing is sent until
 its `Retry-After` has passed. A 413 splits the batch in half; any other 4xx
-drops it and logs one warning. Every method returns at once and is safe from
+drops it and logs one warning. A hit that waited more than 7 days is recorded
+with the time it arrived. Every method returns at once and is safe from
 any thread.
 
 **Consent and identity.** Anonymous by default: nothing that identifies the
-device is stored — the only thing written before consent is the flag that
-`app.install` was sent.
+device or the user is stored. Before consent only two things are written: the
+flag that `app.install` was sent and, with `queueDir` set, the hits waiting to be
+sent, with their session id.
 
 ```kotlin
 usage.consent(true)       // mints a random install id, stores it, sends it as `installid`
 usage.consent(false)      // deletes it, and strips it from hits still queued
-usage.identify("user_42") // at sign-in: sends `userid` and `loggedin`; stores nothing
+usage.identify("user_42") // at sign-in: sends `userid` and `loggedin`; never stored
 usage.clearIdentity()     // at sign-out: forgets the user id
 ```
 
@@ -378,8 +391,12 @@ When you know the signed-in user at launch, pass `userId` to the constructor
 instead of calling `identify`: every hit is then linked to them, `app.open`
 included.
 
-Hits waiting in `queueDir` hold the install ID and user ID they were recorded
-with until they are sent; withdrawing consent strips the install ID from them.
+The user ID is never written to `queueDir`, so a hit sent by a later launch has
+none. A waiting hit keeps its install ID; withdrawing consent strips it.
+
+Android's Auto Backup copies `SharedPreferences` and `filesDir` to a new phone, the
+install ID included. Exclude both in your backup rules if a new phone should count
+as a new install.
 
 The server keeps `installid` and `userid` only once your organization has
 switched identity collection on in the dashboard.

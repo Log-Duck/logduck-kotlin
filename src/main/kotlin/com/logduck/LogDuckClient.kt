@@ -1,6 +1,7 @@
 package com.logduck
 
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -39,8 +40,8 @@ import java.util.concurrent.CompletableFuture
  * `java.time`.
  *
  * @param apiKey Your LogDuck API key; it starts with `ld_`. Surrounding
- *   whitespace is trimmed. An empty key, or one with a control character, makes
- *   every send fail without a request.
+ *   whitespace is trimmed. A key that is missing, empty or holds anything but
+ *   printable ASCII makes every send fail without a request.
  * @param source The app or service sending events (max 200), attached to every
  *   event.
  * @param userId The user id for events that set none of their own (max 128),
@@ -68,8 +69,8 @@ import java.util.concurrent.CompletableFuture
  * @param logger Where warnings go.
  */
 public class LogDuckClient @JvmOverloads constructor(
-    apiKey: String,
-    private val source: String,
+    apiKey: String?,
+    source: String?,
     userId: String? = null,
     private val throwOnError: Boolean = false,
     private val retryEnabled: Boolean = true,
@@ -93,7 +94,11 @@ public class LogDuckClient @JvmOverloads constructor(
     // for one (timeout, cancellation) without being held by a blocking socket,
     // and sendAsync's futures live here. A SupervisorJob, so one failure does
     // not cancel the rest.
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    // Threads of the client's own for the blocking requests: a LogDuck that
+    // hangs must not use up the Dispatchers.IO the app shares.
+    private val requests = Dispatchers.IO.limitedParallelism(MAX_REQUESTS)
 
     private val json = Json {
         // A field the server adds later must not break an older client.
@@ -103,17 +108,18 @@ public class LogDuckClient @JvmOverloads constructor(
     // Trimmed once: a key pasted with a trailing newline would otherwise be
     // refused by the server on every send, or rejected by the HTTP layer as a
     // header injection.
-    private val apiKey = apiKey.trim()
+    private val apiKey = apiKey.orEmpty().trim()
+    private val source = source.orEmpty()
 
     /** Why the key cannot be used, or `null`. Never contains the key itself. */
     private val apiKeyProblem: String? = when {
         this.apiKey.isEmpty() -> "API key is not configured"
-        this.apiKey.any { it < ' ' || it == '\u007F' } -> "API key is invalid"
+        this.apiKey.any { it !in ' '..'~' } -> "API key is invalid"
         else -> null
     }
 
     /** `null` when `baseUrl` is unusable. */
-    private val eventsUrl: String? = eventsUrl(baseUrl)
+    private val eventsUrl: String? = endpoint(baseUrl, "/v1/events")
 
     /** Per attempt, in milliseconds; `null` for no limit. */
     private val attemptTimeout: Long? = asLimit(timeout)
@@ -126,7 +132,7 @@ public class LogDuckClient @JvmOverloads constructor(
 
     init {
         apiKeyProblem?.let { logger.warn("$it - all requests will fail", null) }
-        if (source.isEmpty()) {
+        if (this.source.isEmpty()) {
             logger.warn("source is not configured - all requests will fail", null)
         }
         if (eventsUrl == null) {
@@ -151,7 +157,7 @@ public class LogDuckClient @JvmOverloads constructor(
             valid = false
         }
 
-        if (source.isEmpty()) {
+        if (this.source.isEmpty()) {
             logger.warn("validation failed: source is not configured", null)
             valid = false
         } else if (source.length > SOURCE_LIMIT) {
@@ -301,25 +307,27 @@ public class LogDuckClient @JvmOverloads constructor(
      * [send] for Java callers who must not block: the future completes with
      * the result (`null` on failure, as [send]), or exceptionally with a
      * [LogDuckException] when `throwOnError` is on. Cancelling
-     * the future cancels the send.
+     * the future cancels the send. The event and the default user id are read
+     * before this returns, so changing either afterwards does not affect it.
      */
     public fun sendAsync(event: LogDuckEvent): CompletableFuture<LogDuckResponse?> =
-        scope.future { send(event) }
+        scope.future(start = CoroutineStart.UNDISPATCHED) { send(event) }
 
     /**
      * One attempt, bounded by [limit] milliseconds in total (`null`: no limit).
      *
      * The transport is blocking and cannot be interrupted, so it runs on
-     * [Dispatchers.IO] outside the caller's job, and the caller waits on it only
+     * [requests] outside the caller's job, and the caller waits on it only
      * as long as the timeout — or until it is cancelled. An attempt left
      * behind finishes on its own, bounded by the transport's own timeouts.
      *
-     * The timeout is measured there, so it is wall-clock time even
-     * when the caller runs under a virtual-time test scheduler.
+     * The timeout is measured on [Dispatchers.Default], which no request
+     * blocks. That also makes it wall-clock time when the caller runs under a
+     * virtual-time test scheduler.
      */
     private suspend fun perform(request: TransportRequest, limit: Long?): TransportResponse =
-        withContext(Dispatchers.IO) {
-            val attempt = scope.async { transport.perform(request) }
+        withContext(Dispatchers.Default) {
+            val attempt = scope.async(requests) { transport.perform(request) }
             if (limit == null) return@withContext attempt.await()
             // A non-positive limit means the budget is spent: report it as the
             // timeout it is rather than making a request that cannot finish.
@@ -452,7 +460,7 @@ public class LogDuckClient @JvmOverloads constructor(
         const val SUBJECT_LIMIT = 500
         const val SESSION_ID_LIMIT = 256
         const val MESSAGE_LIMIT = 500
-        const val EMOJI_LIMIT = 10
+        const val EMOJI_LIMIT = 32
         const val USER_ID_LIMIT = 128
         const val PLACE_NAME_LIMIT = 100
 
@@ -476,14 +484,17 @@ public class LogDuckClient @JvmOverloads constructor(
         /** The server's cap on the whole request body (64 KiB). */
         const val BODY_BYTES_LIMIT = 65_536
 
+        /** The most requests under way at once; the rest wait their turn, inside their own timeout. */
+        private const val MAX_REQUESTS = 64
+
         private val LOOPBACK = setOf("localhost", "127.0.0.1", "[::1]", "::1")
 
         /**
-         * `{baseUrl}/v1/events`, or `null` unless [baseUrl] is an absolute
+         * [baseUrl] followed by [path], or `null` unless [baseUrl] is an absolute
          * https URL with a host. Plain http is allowed for loopback only, so a
          * key never crosses a network in the clear.
          */
-        fun eventsUrl(baseUrl: String): String? {
+        fun endpoint(baseUrl: String, path: String): String? {
             val uri = try {
                 URI(baseUrl.trim())
             } catch (_: URISyntaxException) {
@@ -495,7 +506,7 @@ public class LogDuckClient @JvmOverloads constructor(
                 "http" -> host in LOOPBACK
                 else -> false
             }
-            return if (ok) "${baseUrl.trim().trimEnd('/')}/v1/events" else null
+            return if (ok) "${baseUrl.trim().trimEnd('/')}$path" else null
         }
 
         /** [value] in milliseconds: 0 when negative, saturated rather than overflowing. */

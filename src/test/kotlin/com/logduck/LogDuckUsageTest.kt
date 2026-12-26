@@ -63,7 +63,7 @@ private val quiet = LogDuckLogger { _, _ -> }
 // one the test asked for with flush() or background().
 private fun testUsage(
     transport: LogDuckTransport,
-    key: String = "ld_client",
+    key: String? = "ld_client",
     appId: String = "com.example.app",
     userId: String? = null,
     storage: UsageStorage? = null,
@@ -73,6 +73,7 @@ private fun testUsage(
     logger: LogDuckLogger = quiet,
     retryEnabled: Boolean = false,
     clock: Clock = Clock.systemUTC(),
+    baseUrl: String = "https://api.logduck.com",
 ) = LogDuckUsage(
     key = key,
     appId = appId,
@@ -82,7 +83,7 @@ private fun testUsage(
     osVersion = osVersion,
     queueDir = queueDir,
     dimensions = null,
-    baseUrl = "https://api.logduck.com",
+    baseUrl = baseUrl,
     transport = transport,
     logger = logger,
     flushInterval = Duration.ofHours(1),
@@ -294,6 +295,18 @@ class LogDuckUsageTest {
         transport.requests.clear()
         usage.flushNow()
         assertEquals(listOf("Home"), transport.hits().map { it.text("screen") })
+    }
+
+    @Test
+    fun `sends that keep failing are reported once`() {
+        val warnings = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val usage = usage(logger = { message, _ -> warnings += message })
+        transport.offline = true
+        usage.screen("Home")
+        repeat(2) { usage.flushNow() }
+        assertTrue(warnings.isEmpty())
+        repeat(5) { usage.flushNow() }
+        assertTrue(warnings.single().contains("three times in a row"))
     }
 
     @Test
@@ -566,6 +579,103 @@ class LogDuckUsageTest {
         usage.screen("Home")
         usage.flushNow()
         assertTrue(transport.requests.single().body.startsWith("""{"key":"ld_client","""))
+    }
+
+    // -- a request that hangs -------------------------------------------------
+
+    /** Runs [test] with a tracker whose first request hangs until `release` counts down, then fails. */
+    private fun whileHanging(
+        userId: String? = null,
+        retryEnabled: Boolean = false,
+        test: (usage: LogDuckUsage, queueFile: File, release: java.util.concurrent.CountDownLatch) -> Unit,
+    ) {
+        val dir = Files.createTempDirectory("logduck-usage").toFile()
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val usage = testUsage(
+            userId = userId,
+            storage = storage,
+            queueDir = dir,
+            retryEnabled = retryEnabled,
+            transport = LogDuckTransport { request ->
+                started.countDown()
+                val first = release.count > 0
+                release.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                if (first) throw IOException("timed out")
+                transport.perform(request)
+            },
+        )
+        try {
+            usage.consent(true)
+            usage.open()
+            usage.flush()
+            assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            test(usage, File(dir, "logduck-usage-queue.json"), release)
+        } finally {
+            release.countDown()
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun eventually(condition: () -> Boolean) {
+        repeat(500) {
+            if (condition()) return
+            Thread.sleep(10)
+        }
+        assertTrue(condition(), "did not happen within 5 seconds")
+    }
+
+    @Test
+    fun `hits are on disk while the first request hangs, and so are later ones after background`() =
+        whileHanging { usage, queueFile, _ ->
+            assertTrue(queueFile.readText().contains("app.install"))
+            usage.screen("Home")
+            usage.background()
+            eventually { queueFile.readText().contains("app.background") }
+        }
+
+    @Test
+    fun `consent withdrawn while a request hangs is stored at once`() = whileHanging { usage, queueFile, _ ->
+        assertTrue(queueFile.readText().contains("installid"))
+        usage.consent(false)
+        eventually { "logduck.installid" !in storage.values && !queueFile.readText().contains("installid") }
+    }
+
+    @Test
+    fun `the retry of a request leaves out an install id withdrawn meanwhile`() =
+        whileHanging(retryEnabled = true) { usage, queueFile, release ->
+            usage.consent(false)
+            eventually { !queueFile.readText().contains("installid") }
+            release.countDown()
+            usage.awaitIdle()
+            assertEquals(listOf("app.install", "app.open"), transport.hits().map { it.text("type") })
+            assertTrue(transport.hits().none { "installid" in it })
+        }
+
+    @Test
+    fun `the user id is sent but never written to disk`() = whileHanging(userId = "user_42") { usage, queueFile, release ->
+        assertFalse(queueFile.readText().contains("user_42"))
+        release.countDown()
+        usage.awaitIdle()
+        usage.flushNow()
+        assertEquals(listOf("user_42", "user_42"), transport.hits().map { it.text("userid") })
+    }
+
+    // -- configuration --------------------------------------------------------
+
+    @Test
+    fun `nothing is sent over plain http, and a missing key does not throw`() {
+        val warnings = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val logger = LogDuckLogger { message, _ -> warnings += message }
+        val plain = testUsage(transport, baseUrl = "http://api.logduck.com", logger = logger)
+        plain.open()
+        plain.flushNow()
+        plain.close()
+        assertTrue(transport.requests.isEmpty())
+        assertTrue(warnings.single().contains("baseUrl"))
+
+        testUsage(transport, key = null, logger = logger).close()
+        assertTrue(warnings.last().contains("no key configured"))
     }
 
     // -- close ----------------------------------------------------------------
