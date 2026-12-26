@@ -159,6 +159,13 @@ public class LogDuckUsageOptions @JvmOverloads constructor(
 
     /** Injected for tests. */
     public val clock: Clock = Clock.systemUTC(),
+
+    /**
+     * Your own id for the signed-in user, when you know it at launch: every
+     * hit is linked to it, `app.open` included. For a sign-in that happens
+     * later, use [LogDuckUsage.identify].
+     */
+    public val userId: String? = null,
 )
 
 /**
@@ -210,7 +217,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
     private var sessionId = randomId()
     private var backgroundedAt: Instant? = null
     private var installId: String? = null
-    private var userId: String? = null
+    private var userId: String? = cleanUserId(options.userId)
     private var lastScreen: String? = null
     private var opened = false
     private var persisted = false
@@ -330,10 +337,19 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
 
     /**
      * Links later hits to your own user id from a signed-in session, and marks
-     * them logged in. Stores nothing on the device. An empty string clears it.
+     * them logged in. Stores nothing on the device. When the user is known at
+     * launch, set [LogDuckUsageOptions.userId] instead.
      */
     public fun identify(userId: String) {
-        submit { this.userId = userId.trim().take(USER_ID_LIMIT).ifEmpty { null } }
+        submit { this.userId = cleanUserId(userId) }
+    }
+
+    /**
+     * Forgets the user id, at sign-out: later hits are no longer linked to it.
+     * The install id is separate; `consent(false)` deletes that.
+     */
+    public fun clearIdentity() {
+        submit { userId = null }
     }
 
     /** Replaces the dimensions attached to every later hit. */
@@ -687,6 +703,9 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         /** The server answers 413 to a body over 64 KiB. */
         const val MAX_BODY_BYTES = 65_536
         const val HOST_LIMIT = 253
+
+        /** Trimmed and cut to the server's limit; null when nothing is left. */
+        fun cleanUserId(userId: String?): String? = userId?.trim()?.take(USER_ID_LIMIT)?.ifEmpty { null }
 
         /** As the server names them (`HIT_PLATFORMS` in its `hit.ts`); it stores any other as `other`. */
         val PLATFORM: String = platformOf(System.getProperty("java.vm.name"))

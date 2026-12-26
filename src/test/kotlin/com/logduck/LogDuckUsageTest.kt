@@ -70,6 +70,7 @@ class LogDuckUsageTest {
         queueDir: File? = null,
         clock: Clock = Clock.fixed(now, ZoneOffset.UTC),
         logger: LogDuckLogger = quiet,
+        userId: String? = null,
     ) = LogDuckUsage(
         LogDuckUsageOptions(
             key = "ld_client",
@@ -83,6 +84,7 @@ class LogDuckUsageTest {
             transport = transport,
             logger = logger,
             clock = clock,
+            userId = userId,
         ),
     )
 
@@ -211,6 +213,23 @@ class LogDuckUsageTest {
         assertNull(cleared["userid"])
         assertNull(cleared["loggedin"])
         assertTrue(storage.values.isEmpty())
+    }
+
+    @Test
+    fun `the userId option is on every hit until clearIdentity`() {
+        val usage = usage(userId = "  user_42  ")
+        usage.consent(true)
+        usage.open()
+        usage.clearIdentity()
+        usage.screen("Home")
+        usage.flushNow()
+
+        val hits = transport.hits()
+        assertEquals(listOf("app.install", "app.open", "screen.view"), hits.map { it.text("type") })
+        assertEquals(listOf("user_42", "user_42", null), hits.map { it.text("userid") })
+        assertEquals(listOf("true", "true", null), hits.map { it.text("loggedin") })
+        // The install id is consent's, not the user's.
+        assertTrue("installid" in hits[2])
     }
 
     @Test

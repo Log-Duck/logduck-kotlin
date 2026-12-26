@@ -341,6 +341,7 @@ class App : Application() {
                 appVersion = BuildConfig.VERSION_NAME,
                 osVersion = "Android ${Build.VERSION.RELEASE}",  // reads like iOS's "iOS 17.5"
                 queueDir = File(filesDir, "logduck"),   // optional — keeps unsent hits across launches
+                // userId = "user_42",                   // optional — the signed-in user, if known at launch
             )
         )
         usage.open()
@@ -385,8 +386,13 @@ device is stored — the only thing written before consent is the flag that
 ```kotlin
 usage.consent(true)       // mints a random install id, stores it, sends it as `installid`
 usage.consent(false)      // deletes it, and strips it from hits still queued
-usage.identify("user_42") // sends `userid` and `loggedin`; stores nothing; "" clears it
+usage.identify("user_42") // at sign-in: sends `userid` and `loggedin`; stores nothing
+usage.clearIdentity()     // at sign-out: forgets the user id
 ```
+
+When you know the signed-in user at launch, set `userId` in
+`LogDuckUsageOptions` instead of calling `identify`: every hit is then linked to
+them, `app.open` included.
 
 Hits waiting in `queueDir` hold the install ID and user ID they were recorded
 with until they are sent; withdrawing consent strips the install ID from them.

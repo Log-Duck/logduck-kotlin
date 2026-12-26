@@ -11,6 +11,7 @@ The first beta. Until 1.2.0, a new beta may contain breaking changes; this file 
 ### Added
 
 - `userId` on an event: the end user who acted, with the client's `userId` as the default for events that set none.
+- `LogDuckUsageOptions.userId`, so `app.open` is linked to the user too, and `LogDuckUsage.clearIdentity()` for sign-out.
 - Where the end user is: `userIp`, `userCountry`, `userRegion`, `userCity`, `userLatitude` and `userLongitude`.
 - `LogDuckClient.sendAsync(event)`, returning a `CompletableFuture`, for Java
   callers who must not block.
