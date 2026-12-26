@@ -24,6 +24,7 @@ The first beta. Until 1.2.0, a new beta may contain breaking changes; this file 
 
 ### Changed
 
+- `LogDuckUsage` reports `jvm` outside Android. Every hit said `android` before.
 - An event type the server would refuse, such as `order-placed`, is refused before it is sent.
 - `timeout` is the total for one attempt, not a connect timeout plus a
   per-read timeout, and a whole send, retry and waits included, never takes

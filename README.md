@@ -360,14 +360,13 @@ The SDK has no Android dependency, so it installs no hooks of its own — the
 observer above is the wiring. On a plain JVM, use `FileUsageStorage(dir)` and
 call `usage.close()` before exiting: it sends what is queued, waiting up to 2
 seconds (`close(timeout)` to change that). With `queueDir` set the queue is on
-disk before that send starts, so hits survive a JVM that exits mid-send. Hits are
-labelled `platform` `android` there too.
+disk before that send starts, so hits survive a JVM that exits mid-send.
 
 **What is sent.** `screen.view` (with `screen`, and `previousscreen` from the
 call before), `app.install` (once ever), `app.open` (once per process),
 `app.foreground` and `app.background`. Every hit carries a random id, the time,
-`platform` `android`, your `appId` (cut to 253 characters), app and OS version, the SDK version, a
-session id, and any `dimensions` (at most ten lowercase keys, never an
+the platform (`android`, or `jvm` anywhere else), your `appId` (cut to 253
+characters), app and OS version, the SDK version, a session id, and any `dimensions` (at most ten lowercase keys, never an
 identifier). The session id lives in memory and is renewed after 30 minutes in
 the background.
 

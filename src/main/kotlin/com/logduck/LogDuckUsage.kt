@@ -176,8 +176,7 @@ public class LogDuckUsageOptions @JvmOverloads constructor(
  * returns at once — the work happens on one background daemon thread. Create
  * one instance per process.
  *
- * Every hit carries `platform: "android"`, including from a plain JVM: the
- * server accepts only web, ios and android today.
+ * Every hit carries its platform: `android` on Android, `jvm` anywhere else.
  *
  * Android: needs minSdk 26 (it uses `java.time`).
  */
@@ -416,7 +415,7 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
                 put("id", randomId())
                 put("type", type)
                 put("time", DateTimeFormatter.ISO_INSTANT.format(at))
-                put("platform", "android")
+                put("platform", PLATFORM)
                 put("host", host)
                 put("sessionid", sessionId)
                 options.appVersion?.let { put("appversion", it.take(VERSION_LIMIT)) }
@@ -688,6 +687,12 @@ public class LogDuckUsage(private val options: LogDuckUsageOptions) {
         /** The server answers 413 to a body over 64 KiB. */
         const val MAX_BODY_BYTES = 65_536
         const val HOST_LIMIT = 253
+
+        /** As the server names them (`HIT_PLATFORMS` in its `hit.ts`); it drops a hit from any other. */
+        val PLATFORM: String = platformOf(System.getProperty("java.vm.name"))
+
+        /** Android's runtime calls itself Dalvik, ART included. */
+        fun platformOf(vmName: String?): String = if (vmName == "Dalvik") "android" else "jvm"
         // Under Android's 5-second ANR threshold, in case close() is called on
         // the main thread.
         val CLOSE_TIMEOUT: Duration = Duration.ofSeconds(2)
